@@ -1,16 +1,17 @@
 #include "cmdeck/abi/extensions.h"
-#include "cmdeck/shell/command_engine.hpp"
+#include "cmdeck/shell/deck_workbench.hpp"
 
 #if defined(KEEL_FREESTANDING)
 
 #include "cmdeck/drivers/boot_drivers.h"
 #include "cmdeck/kernel/arch.h"
 #include "cmdeck/kernel/console_log.h"
+#include "cmdeck/kernel/cpu.h"
 #include "cmdeck/kernel/device_manager.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/fb_console.h"
 #include "cmdeck/kernel/fb_console_font.h"
 #include "cmdeck/kernel/framebuffer.h"
-#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/laptop_power.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/process.h"
@@ -18,15 +19,14 @@
 #include "cmdeck/kernel/vfs.h"
 #include "cmdeck/shell/remote_server.hpp"
 #include "cmdeck/shell/ring0_platform_window.hpp"
-#include "guikit/guikit.hpp"
 #include "guikit/app/main_window.hpp"
 #include "guikit/sw.hpp"
-#include "guikit/views/console.hpp"
-#include "keel/atomic.h"
 #include "keel/format.h"
+#include "keel/fs.h"
 #include "keel/smart_ptr.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
+#include "keel/time.h"
 
 namespace {
 
@@ -36,117 +36,27 @@ cmdeck::FramebufferConsole g_tty1Console{};
 cmdeck::DeviceManager* g_dmRef = nullptr;
 guikit::MainWindow* g_mainWinRef = nullptr;
 
-char key_to_tty_ascii(guikit::Key key, bool shift) noexcept {
-    using guikit::Key;
-    const keel::u16 kv = keel::as<keel::u16>(key);
-    const keel::u16 aVal = keel::as<keel::u16>(Key::A);
-    const keel::u16 zVal = keel::as<keel::u16>(Key::Z);
-    if (kv >= aVal && kv <= zVal) {
-        const char base = shift ? 'A' : 'a';
-        return keel::as<char>(base + keel::as<char>(kv - aVal));
-    }
-    switch (key) {
-        case Key::Digit0: return shift ? ')' : '0';
-        case Key::Digit1: return shift ? '!' : '1';
-        case Key::Digit2: return shift ? '@' : '2';
-        case Key::Digit3: return shift ? '#' : '3';
-        case Key::Digit4: return shift ? '$' : '4';
-        case Key::Digit5: return shift ? '%' : '5';
-        case Key::Digit6: return shift ? '^' : '6';
-        case Key::Digit7: return shift ? '&' : '7';
-        case Key::Digit8: return shift ? '*' : '8';
-        case Key::Digit9: return shift ? '(' : '9';
-        case Key::Space: return ' ';
-        case Key::Minus: return shift ? '_' : '-';
-        case Key::Equal: return shift ? '+' : '=';
-        case Key::LeftBracket: return shift ? '{' : '[';
-        case Key::RightBracket: return shift ? '}' : ']';
-        case Key::Backslash: return shift ? '|' : '\\';
-        case Key::Semicolon: return shift ? ':' : ';';
-        case Key::Apostrophe: return shift ? '"' : '\'';
-        case Key::Grave: return shift ? '~' : '`';
-        case Key::Comma: return shift ? '<' : ',';
-        case Key::Period: return shift ? '>' : '.';
-        case Key::Slash: return shift ? '?' : '/';
-        case Key::Numpad0: return '0';
-        case Key::Numpad1: return '1';
-        case Key::Numpad2: return '2';
-        case Key::Numpad3: return '3';
-        case Key::Numpad4: return '4';
-        case Key::Numpad5: return '5';
-        case Key::Numpad6: return '6';
-        case Key::Numpad7: return '7';
-        case Key::Numpad8: return '8';
-        case Key::Numpad9: return '9';
-        case Key::NumpadAdd: return '+';
-        case Key::NumpadSubtract: return '-';
-        case Key::NumpadMultiply: return '*';
-        case Key::NumpadDivide: return '/';
-        case Key::NumpadDecimal: return '.';
-        default: return '\0';
-    }
-}
-
-struct Tty1QueuedKey {
-    guikit::Key key = guikit::Key::None;
-    guikit::KeyModifiers mods{};
-};
-
-struct Tty1ShellState {
-    static constexpr keel::usize kKeyCap = 64u;
-    static constexpr keel::usize kHistCap = 8u;
-
-    cmdeck::IrqSpinLock keyLock{};
-    keel::StaticArray<Tty1QueuedKey, kKeyCap> keyRing{};
-    keel::usize keyHead = 0u;
-    keel::usize keyCount = 0u;
-
+// Minimal live kernel log TTY1 console (Ctrl+Alt+F1 -> TTY1 | Ctrl+Alt+F2 -> GUI Deck).
+struct Tty1LogState {
     keel::u64 lastLogSeq = 0u;
-    keel::String line{};
-    keel::StaticArray<keel::FixedString<128>, kHistCap> history{};
-    keel::usize histCount = 0u;
-    keel::usize histPos = 0u;
     bool bannerDrawn = false;
-
-    void enqueueKey(guikit::Key key, guikit::KeyModifiers mods) noexcept {
-        cmdeck::IrqSpinLockGuard guard(keyLock);
-        if (keyCount >= kKeyCap) return;
-        const keel::usize tail = (keyHead + keyCount) % kKeyCap;
-        keyRing[tail] = Tty1QueuedKey{key, mods};
-        ++keyCount;
-    }
-
-    bool popKey(Tty1QueuedKey& out) noexcept {
-        cmdeck::IrqSpinLockGuard guard(keyLock);
-        if (keyCount == 0u) return false;
-        out = keyRing[keyHead];
-        keyHead = (keyHead + 1u) % kKeyCap;
-        --keyCount;
-        return true;
-    }
+    bool clearRequested = false;
 
     void resetScreen() noexcept {
         if (!g_tty1Console.is_initialized()) return;
         g_tty1Console.clear();
-        g_tty1Console.write("=== cmdeck TTY1 Console (Ctrl+Alt+F2 -> GUI Deck | help for commands) ===\n");
-        g_tty1Console.write("cmdeck# ");
-        g_tty1Console.write(line.as_ref());
+        g_tty1Console.write("=== cmdeck TTY1 Kernel Log (Ctrl+Alt+F2 -> GUI Workbench | Ctrl+L -> Clear) ===\n");
         bannerDrawn = true;
     }
 
-    void redrawPromptLine() noexcept {
-        g_tty1Console.write("\r\x1b[2Kcmdeck# ");
-        g_tty1Console.write(line.as_ref());
-    }
-
-    template <typename StateT>
-    void pumpLogsAndKeys(cmdeck::DeviceManager& dm, StateT& uiState) noexcept {
+    void pumpLogs() noexcept {
         if (!g_tty1Console.is_initialized()) return;
-        if (!bannerDrawn) {
+        if (clearRequested) {
+            clearRequested = false;
+            resetScreen();
+        } else if (!bannerDrawn) {
             resetScreen();
         }
-
-        // Stream newly appended kernel console_log bytes without clobbering user input.
         char logBuf[1024]{};
         keel::u64 startSeq = 0u;
         keel::u64 nextSeq = 0u;
@@ -155,95 +65,14 @@ struct Tty1ShellState {
         );
         if (got > 0u) {
             lastLogSeq = nextSeq;
-            g_tty1Console.write("\r\x1b[2K");
             g_tty1Console.write(keel::StringRef(logBuf, got));
             if (logBuf[got - 1u] != '\n') g_tty1Console.write("\n");
-            g_tty1Console.write("cmdeck# ");
-            g_tty1Console.write(line.as_ref());
-        }
-
-        Tty1QueuedKey qk{};
-        while (popKey(qk)) {
-            if (qk.mods.ctrl && qk.key == guikit::Key::L) {
-                resetScreen();
-                continue;
-            }
-            if (qk.mods.ctrl && qk.key == guikit::Key::C) {
-                line.clear();
-                g_tty1Console.write("^C\ncmdeck# ");
-                continue;
-            }
-            if (qk.key == guikit::Key::Enter || qk.key == guikit::Key::NumpadEnter) {
-                g_tty1Console.write("\n");
-                if (!line.empty()) {
-                    const keel::usize slot = histCount % kHistCap;
-                    history[slot].assign(line.as_ref());
-                    ++histCount;
-                    histPos = histCount;
-                    const auto sr = cmdeck::shell::execute_shell_command(&dm, line.as_ref());
-                    if (sr.request_clear) {
-                        uiState.consoleBuf.Clear();
-                        resetScreen();
-                    } else {
-                        uiState.consoleBuf.AppendCommand("cmdeck# ", line.as_ref());
-                        if (!sr.output.empty()) {
-                            if (sr.ok) {
-                                uiState.consoleBuf.AppendOutput(sr.output.as_ref());
-                            } else {
-                                uiState.consoleBuf.AppendError(sr.output.as_ref());
-                            }
-                            g_tty1Console.write(sr.output.as_ref());
-                            if (sr.output.back() != '\n') g_tty1Console.write("\n");
-                        }
-                        uiState.consoleBuf.ScrollToBottom();
-                    }
-                    if (sr.request_reboot) uiState.pendingReboot = true;
-                    if (sr.request_reboot_host) uiState.pendingRebootHost = true;
-                    if (sr.request_poweroff) uiState.pendingPoweroff = true;
-                }
-                line.clear();
-                g_tty1Console.write("cmdeck# ");
-                continue;
-            }
-            if (qk.key == guikit::Key::Backspace) {
-                if (!line.empty()) {
-                    line.pop_back();
-                    g_tty1Console.write("\b \b");
-                }
-                continue;
-            }
-            if (qk.key == guikit::Key::Up) {
-                const keel::usize minPos = (histCount > kHistCap) ? (histCount - kHistCap) : 0u;
-                if (histPos > minPos) {
-                    --histPos;
-                    line.assign(history[histPos % kHistCap].as_ref());
-                    redrawPromptLine();
-                }
-                continue;
-            }
-            if (qk.key == guikit::Key::Down) {
-                if (histPos < histCount) {
-                    ++histPos;
-                    if (histPos == histCount) {
-                        line.clear();
-                    } else {
-                        line.assign(history[histPos % kHistCap].as_ref());
-                    }
-                    redrawPromptLine();
-                }
-                continue;
-            }
-            const char ch = key_to_tty_ascii(qk.key, qk.mods.shift);
-            if (ch != '\0' && line.size() < 127u) {
-                line.push_back(ch);
-                g_tty1Console.write(keel::StringRef(&ch, 1u));
-            }
         }
         g_tty1Console.flush();
     }
 };
 
-Tty1ShellState g_tty1Shell{};
+Tty1LogState g_tty1Log{};
 
 void init_tty1_console(cmdeck::DeviceManager& dm) noexcept {
     if (!dm.has_framebuffer() || g_tty1Console.is_initialized()) return;
@@ -255,15 +84,17 @@ void init_tty1_console(cmdeck::DeviceManager& dm) noexcept {
 
 void on_tty_key(guikit::Key key, guikit::KeyModifiers mods, bool pressed) noexcept {
     if (!pressed) return;
-    g_tty1Shell.enqueueKey(key, mods);
+    if (mods.ctrl && key == guikit::Key::L) {
+        g_tty1Log.clearRequested = true;
+    }
 }
 
 void on_tty_switch(keel::u32 ttyIndex) noexcept {
     if (ttyIndex != 1u && ttyIndex != 2u) return;
     if (ttyIndex == 1u && g_dmRef) {
         init_tty1_console(*g_dmRef);
-        g_tty1Shell.bannerDrawn = false;
-        g_tty1Shell.resetScreen();
+        g_tty1Log.bannerDrawn = false;
+        g_tty1Log.resetScreen();
         if (g_tty1Console.is_initialized()) {
             g_tty1Console.flush();
         }
@@ -285,158 +116,483 @@ void register_cmdeck_platform() noexcept {
     });
 }
 
-struct DeckUiState {
-    cmdeck::DeviceManager* dm = nullptr;
-    cmdeck::shell::CmdeckRemoteServer* remote = nullptr;
-    keel::String cmdInput{};
-    guikit::ConsoleBuffer consoleBuf{};
-    bool pendingReboot = false;
-    bool pendingRebootHost = false;
-    bool pendingPoweroff = false;
+class BareDeckBackend final : public cmdeck::shell::IDeckSystemBackend {
+public:
+    static constexpr keel::usize kMaxTrackedProcs = 32u;
 
-    void runCmd(keel::StringRef rawCmd) {
-        keel::StringRef cmd = rawCmd;
-        while (!cmd.empty() && (cmd.front() == ' ' || cmd.front() == '\t' || cmd.front() == '\r' || cmd.front() == '\n')) {
-            cmd.remove_prefix(1u);
-        }
-        while (!cmd.empty() && (cmd.back() == ' ' || cmd.back() == '\t' || cmd.back() == '\r' || cmd.back() == '\n')) {
-            cmd.remove_suffix(1u);
-        }
-        if (cmd.empty()) return;
-        const auto sr = cmdeck::shell::execute_shell_command(dm, cmd);
-        if (sr.request_clear) {
-            consoleBuf.Clear();
-            return;
-        }
-        consoleBuf.AppendCommand("cmdeck> ", cmd);
-        consoleBuf.PushHistory(cmd);
-        if (!sr.output.empty()) {
-            if (sr.ok) {
-                consoleBuf.AppendOutput(sr.output.as_ref());
-            } else {
-                consoleBuf.AppendError(sr.output.as_ref());
-            }
-        }
-        consoleBuf.ScrollToBottom();
-        if (sr.request_reboot) pendingReboot = true;
-        if (sr.request_reboot_host) pendingRebootHost = true;
-        if (sr.request_poweroff) pendingPoweroff = true;
-    }
-};
+    struct TrackedProc {
+        bool used = false;
+        bool exited = false;
+        bool killRequested = false;
+        keel::i32 exitCode = -1;
+        keel::u64 pid = 0u;
+        keel::u64 startMs = 0u;
+        keel::u64 endMs = 0u;
+        keel::FixedString<64> name{};
+        keel::FixedString<128> cwd{};
+        keel::String stdoutBuf{};
+        keel::String stderrBuf{};
+        void* handle = nullptr;
+    };
 
-void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
-    using namespace guikit;
-    auto& dm = *st.dm;
-    char buf[192]{};
-
-    auto root = Column(ui, ColumnOptions{.gap = 10.0f, .padding = Padding::All(14.0f)});
-
-    // Header
-    {
-        auto hdr = Row(ui, RowOptions{.gap = 10.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-        Heading(ui, HeadingOptions{.label = "cmdeck OS v0.1", .level = HeadingLevel::H1, .width = AxisSize::Fit()});
-        Tag(ui, "x86_64", TagOptions{.variant = UiVariant::Primary});
-        Tag(ui, dm.is_boot_esp_mounted() ? "/boot: RW" : "/boot: OFF",
-            TagOptions{.variant = dm.is_boot_esp_mounted() ? UiVariant::Success : UiVariant::Warning});
-        Tag(ui, dm.is_data_mounted() ? "/data: RW" : "/data: OFF",
-            TagOptions{.variant = dm.is_data_mounted() ? UiVariant::Success : UiVariant::Warning});
-        Spacer(ui);
-        Text(ui, "Ctrl+Alt+F1: TTY1  |  *.drv / *.app / *.nk");
-    }
-
-    Separator(ui);
-
-    // Disks & Write-Protect status
-    Heading(ui, HeadingOptions{.label = "Storage & Write-Protection", .level = HeadingLevel::H3});
-    if (dm.disk_count() == 0u) {
-        Text(ui, "No block devices registered.");
-    } else {
-        for (keel::usize i = 0u; i < dm.disk_count(); ++i) {
-            if (const auto* d = dm.disk_info(i)) {
-                auto dr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-                Text(ui, keel::format_buf(buf, "[{}] {}  {} blocks ({} B)",
-                                          i, d->name.as_ref(), d->block_count, d->block_size));
-                Tag(ui, d->removable ? "REMOVABLE" : "FIXED SSD");
-                Tag(ui, d->write_protected ? "WRITE-PROTECTED" : "READ-WRITE",
-                    TagOptions{.variant = d->write_protected ? UiVariant::Warning : UiVariant::Success});
+    explicit BareDeckBackend(cmdeck::DeviceManager& dm) noexcept : m_dm(dm) {}
+    ~BareDeckBackend() noexcept override {
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            if (m_procs[i].handle) {
+                cmdeck::process_close_handle(m_procs[i].handle);
+                m_procs[i].handle = nullptr;
             }
         }
     }
 
-    // Loaded drivers & USB summary
-    {
-        auto sum = Row(ui, RowOptions{.gap = 16.0f, .height = AxisSize::Fit()});
+    cmdeck::Error listDir(keel::StringRef vfsPath, keel::Array<cmdeck::shell::DeckDirEntry>& out) override {
+        out.clear();
+        const cmdeck::Error re = cmdeck::kernel_vfs().read_dir(vfsPath, [&](const cmdeck::FsDirItem& item) -> bool {
+            cmdeck::shell::DeckDirEntry e{};
+            e.name.assign(item.name);
+            e.size = item.size;
+            e.is_dir = item.is_dir;
+            out.push_back(e);
+            return true;
+        });
+        return re;
+    }
+
+    cmdeck::Error readTextPreview(keel::StringRef vfsPath, keel::usize maxBytes, keel::String& out) override {
+        auto fr = keel::fs_read_file(vfsPath);
+        if (fr.is_err()) return fr.error();
+        out = cmdeck::shell::FormatPreviewTextOrHex(fr.value().as_ref(), maxBytes, 512u);
+        return cmdeck::Error::ok();
+    }
+
+    cmdeck::Error readTextConfig(keel::StringRef vfsPath, keel::String& out) override {
+        auto tr = keel::fs_read_text(vfsPath);
+        if (tr.is_err()) return tr.error();
+        out = keel::move(tr.value());
+        return cmdeck::Error::ok();
+    }
+
+    cmdeck::Error writeTextConfig(keel::StringRef vfsPath, keel::StringRef content) override {
+        const keel::StringRef dir = keel::path_dirname(vfsPath);
+        if (!dir.empty() && dir != "/") {
+            keel::discard(keel::fs_create_dirs(dir));
+        }
+        const cmdeck::Error e = keel::fs_write_text(vfsPath, content);
+        if (e.is_ok()) m_dm.sync_storage();
+        return e;
+    }
+
+    cmdeck::Error makeDir(keel::StringRef vfsPath) override {
+        const cmdeck::Error e = keel::fs_create_dirs(vfsPath);
+        if (e.is_ok()) m_dm.sync_storage();
+        return e;
+    }
+
+    cmdeck::Error removePath(keel::StringRef vfsPath) override {
+        const cmdeck::Error e = keel::fs_remove(vfsPath);
+        if (e.is_ok()) m_dm.sync_storage();
+        return e;
+    }
+
+    cmdeck::Error renamePath(keel::StringRef oldPath, keel::StringRef newPath) override {
+        const cmdeck::Error e = keel::fs_rename(oldPath, newPath);
+        if (e.is_ok()) m_dm.sync_storage();
+        return e;
+    }
+
+    cmdeck::Error copyFile(keel::StringRef srcPath, keel::StringRef dstPath) override {
+        const cmdeck::Error e = keel::fs_copy_file(srcPath, dstPath);
+        if (e.is_ok()) m_dm.sync_storage();
+        return e;
+    }
+
+    bool launchApp(keel::StringRef vfsPath, keel::StringRef, keel::StringRef cwd, keel::String& outMsg) override {
+        keel::StringRef argvBuf[1] = {vfsPath};
+        cmdeck::UserProcessSpawnOptions sopts{};
+        sopts.cwd = cwd.empty() ? keel::path_dirname(vfsPath) : cwd;
+        auto sp = cmdeck::process_spawn_file(vfsPath, keel::ArrayRef<keel::StringRef>(argvBuf, 1u), sopts);
+        if (sp.is_err()) {
+            char b[128]{};
+            outMsg.assign(keel::format_buf(b, "Failed to launch {} (code {})", vfsPath, keel::as<keel::i32>(sp.error().code)));
+            return false;
+        }
+        void* ph = sp.value();
+        const keel::u64 pid = cmdeck::process_handle_pid(ph);
+        const keel::usize slot = findOrRecycleSlot();
+        auto& tp = m_procs[slot];
+        if (tp.handle) cmdeck::process_close_handle(tp.handle);
+        tp = TrackedProc{};
+        tp.used = true;
+        tp.pid = pid;
+        tp.startMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
+        tp.name.assign(keel::path_basename(vfsPath));
+        tp.cwd.assign(sopts.cwd);
+        tp.handle = ph;
+
+        char b[128]{};
+        outMsg.assign(keel::format_buf(b, "Started {} (PID {})", tp.name.as_ref(), pid));
+        return true;
+    }
+
+    bool runNkScript(keel::StringRef vfsPath, keel::String& outMsg, keel::u64& outOpenedUiAppId) override {
+        outOpenedUiAppId = 0u;
+        if (keel::fs_exists("/data/apps/nk.app")) {
+            return launchApp("/data/apps/nk.app", vfsPath, keel::path_dirname(vfsPath), outMsg);
+        }
+        outMsg.assign("NumKit runtime (/data/apps/nk.app) is not installed yet on this USB image.");
+        return false;
+    }
+
+    bool loadDriver(keel::StringRef vfsPath, keel::String& outMsg) override {
+        auto lr = cmdeck::drv_load_file(vfsPath, cmdeck::kDrvFlagGlobal);
+        char b[160]{};
+        if (lr.is_err()) {
+            outMsg.assign(keel::format_buf(b, "loaddrv {} failed (code {})", vfsPath, keel::as<keel::i32>(lr.error().code)));
+            return false;
+        }
+        outMsg.assign(keel::format_buf(b, "Loaded signed driver {}", vfsPath));
+        return true;
+    }
+
+    bool evalNkRepl(keel::StringRef, keel::String& outText, bool& outIsError, keel::u64& outOpenedUiAppId) override {
+        outOpenedUiAppId = 0u;
+        outIsError = true;
+        outText.assign("Ring-3 /data/apps/nk.app is not yet installed on this image. All OS tools are available in the ActivityBar.");
+        return false;
+    }
+
+    void resetNkRepl() override {}
+
+    bool isNkRuntimeAvailable() const noexcept override {
+        return keel::fs_exists("/data/apps/nk.app");
+    }
+
+    keel::usize listRunningUiApps(keel::MutArrayRef<cmdeck::shell::DeckRunningUiAppInfo>) const override {
+        return 0u;
+    }
+    void renderRunningUiApp(keel::u64, guikit::Context&) override {}
+    void closeRunningUiApp(keel::u64) override {}
+
+    void pollAndSnapshot(cmdeck::shell::DeckSystemSnapshot& out) override {
+        pollTrackedProcs();
+
+        out.arch.assign("x86_64");
+        out.gpu_name.assign(m_dm.active_gpu_name());
+        out.audio_name.assign(m_dm.audio_name());
+        out.nic_name.assign(m_dm.nic_name());
+        out.ip_addr.assign(m_dm.ip_string());
+        out.mac_addr.assign(m_dm.mac_string());
+        out.net_endpoint = m_dm.network_endpoint_summary(cmdeck::shell::CmdeckRemoteServer::kDefaultPort);
+        out.net_up = m_dm.is_network_up();
+        out.boot_mounted = m_dm.is_boot_esp_mounted();
+        out.data_mounted = m_dm.is_data_mounted();
+        out.fb_width = m_dm.framebuffer_info().width;
+        out.fb_height = m_dm.framebuffer_info().height;
+        out.online_cpus = cmdeck::online_cpu_count();
+        const auto ss = cmdeck::sched_stats();
+        out.active_threads = ss.active_threads;
+        out.ready_threads = ss.ready_threads;
+        out.context_switches = ss.context_switches;
+        const auto tel = m_dm.laptop_telemetry();
+        out.cpu_temp_c = tel.cpu_temp_c;
+        out.battery_pct = tel.battery_percent;
+        out.ac_online = tel.ac_online;
+        out.uptime_ms = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
+        if (const auto* pg = m_dm.pages()) {
+            out.total_ram_bytes = keel::as<keel::u64>(pg->total_pages()) * 4096ULL;
+            out.used_ram_bytes = keel::as<keel::u64>(pg->used_pages()) * 4096ULL;
+        }
+        out.nk_available = isNkRuntimeAvailable();
+
+        const auto bn = cmdeck::query_boot_next_status();
+        out.bootnext_supported = bn.supported;
+        out.has_boot_current = bn.has_boot_current;
+        out.boot_current = bn.boot_current;
+        out.has_boot_next = bn.has_boot_next;
+        out.boot_next = bn.boot_next;
+        out.bootnext_efi_status = bn.last_efi_status;
+
+        out.ota_efi_present = false;
+        out.ota_efi_bytes = 0u;
+        out.ota_bak_present = false;
+        out.ota_bak_bytes = 0u;
+        if (out.boot_mounted) {
+            if (auto st = keel::fs_stat("/boot/EFI/BOOT/BOOTX64.EFI"); st.is_ok()) {
+                out.ota_efi_present = true;
+                out.ota_efi_bytes = st.value().size;
+            }
+            if (auto st = keel::fs_stat("/boot/EFI/BOOT/BOOTX64.EFI.BAK"); st.is_ok()) {
+                out.ota_bak_present = true;
+                out.ota_bak_bytes = st.value().size;
+            }
+        }
+
+        out.disks.clear();
+        for (keel::usize i = 0u; i < m_dm.disk_count(); ++i) {
+            if (const auto* d = m_dm.disk_info(i)) {
+                cmdeck::shell::DeckDiskInfo di{};
+                di.name = d->name;
+                di.block_count = d->block_count;
+                di.block_size = d->block_size;
+                di.removable = d->removable;
+                di.write_protected = d->write_protected;
+                di.mounted_data = d->mounted_data;
+                di.mounted_boot = d->mounted_boot;
+                out.disks.push_back(di);
+            }
+        }
+
+        out.drivers.clear();
         keel::StaticArray<cmdeck::DrvModuleInfo, 16> drvs{};
         const keel::usize nm = cmdeck::drv_list_loaded(drvs.as_mut_ref());
-        Text(ui, keel::format_buf(buf, "Signed .drv loaded: {}", nm));
+        for (keel::usize i = 0u; i < nm; ++i) {
+            cmdeck::shell::DeckDriverInfo mi{};
+            mi.name = drvs[i].name;
+            mi.path = drvs[i].path;
+            mi.mapped_pages = drvs[i].mapped_pages;
+            mi.ref_count = drvs[i].ref_count;
+            out.drivers.push_back(mi);
+        }
 
+        out.usb_devices.clear();
         keel::StaticArray<cmdeck::UsbDeviceTelemetry, 32> usb{};
         keel::u64 irqs = 0u;
-        const keel::usize nu = dm.usb_devices(usb.as_mut_ref(), irqs);
-        Text(ui, keel::format_buf(buf, "USB devices: {} (xHCI IRQs: {})", nu, irqs));
+        const keel::usize nu = m_dm.usb_devices(usb.as_mut_ref(), irqs);
+        out.usb_irqs = irqs;
+        for (keel::usize i = 0u; i < nu; ++i) {
+            cmdeck::shell::DeckUsbInfo ui{};
+            ui.bus_id = usb[i].bus_id;
+            ui.slot_id = usb[i].slot_id;
+            ui.root_port = usb[i].root_port;
+            ui.speed = usb[i].speed;
+            ui.vendor_id = usb[i].vendor_id;
+            ui.product_id = usb[i].product_id;
+            ui.dev_class = usb[i].dev_class;
+            ui.manufacturer = usb[i].manufacturer;
+            ui.product = usb[i].product;
+            out.usb_devices.push_back(ui);
+        }
 
-        const auto tel = dm.laptop_telemetry();
-        Text(ui, keel::format_buf(buf, "CPU TEMP: {} C", tel.cpu_temp_c));
-    }
+        out.pcie_devices.clear();
+        const auto pdevs = m_dm.pcie_bus().devices();
+        for (keel::usize i = 0u; i < pdevs.size(); ++i) {
+            cmdeck::shell::DeckPcieInfo pi{};
+            pi.bus = pdevs[i].bdf.bus;
+            pi.device = pdevs[i].bdf.device;
+            pi.function = pdevs[i].bdf.function;
+            pi.vendor_id = pdevs[i].vendor_id;
+            pi.device_id = pdevs[i].device_id;
+            pi.class_code = pdevs[i].class_code;
+            pi.subclass = pdevs[i].subclass;
+            pi.prog_if = pdevs[i].prog_if;
+            out.pcie_devices.push_back(pi);
+        }
 
-    Separator(ui);
+        out.processes.clear();
+        const keel::u64 nowMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            const auto& tp = m_procs[i];
+            if (!tp.used) continue;
+            cmdeck::shell::DeckProcInfo pi{};
+            pi.pid = tp.pid;
+            pi.name = tp.name;
+            pi.cwd = tp.cwd;
+            pi.exited = tp.exited;
+            pi.kill_requested = tp.killRequested;
+            pi.exit_code = tp.exitCode;
+            pi.elapsed_ms = (tp.exited ? tp.endMs : nowMs) - tp.startMs;
+            pi.stdout_bytes = tp.stdoutBuf.size();
+            pi.stderr_bytes = tp.stderrBuf.size();
+            out.processes.push_back(pi);
+        }
 
-    // Quick Action Bar
-    {
-        auto acts = Row(ui, RowOptions{.gap = 8.0f, .height = AxisSize::Fit()});
-        if (Button(ui, ButtonOptions{.text = "help"}).clicked) st.runCmd("help");
-        if (Button(ui, ButtonOptions{.text = "mounts"}).clicked) st.runCmd("mounts");
-        if (Button(ui, ButtonOptions{.text = "lsusb"}).clicked) st.runCmd("lsusb");
-        if (Button(ui, ButtonOptions{.text = "lspci"}).clicked) st.runCmd("lspci");
-        if (Button(ui, ButtonOptions{.text = "lsdrv"}).clicked) st.runCmd("lsdrv");
-        if (Button(ui, ButtonOptions{.text = "dmesg"}).clicked) st.runCmd("dmesg");
-        if (Button(ui, ButtonOptions{.text = "ls /data/apps"}).clicked) st.runCmd("ls /data/apps");
-        if (Button(ui, ButtonOptions{.text = "run hello"}).clicked) st.runCmd("run hello");
-        if (Button(ui, ButtonOptions{.text = "ip"}).clicked) st.runCmd("ip");
-        if (Button(ui, ButtonOptions{.text = "bootnext"}).clicked) st.runCmd("bootnext");
-        if (Button(ui, ButtonOptions{.text = "bootwin"}).clicked) st.runCmd("bootwin");
-        if (Button(ui, ButtonOptions{.text = "clear"}).clicked) st.runCmd("clear");
-    }
-
-    // Interactive Command Bar
-    {
-        auto cmdRow = Row(ui, RowOptions{.gap = 8.0f, .height = AxisSize::Fit()});
-        const auto inp = InputField(ui, st.cmdInput,
-                                    InputFieldOptions{.placeholder = "Enter shell command (help, run hello, loaddrv ...)"});
-        const bool execClicked = Button(ui, ButtonOptions{.text = "Exec", .variant = UiVariant::Primary}).clicked;
-        if ((execClicked || inp.submitted) && !st.cmdInput.empty()) {
-            keel::String copy = keel::String::from(st.cmdInput.as_ref());
-            st.cmdInput.clear();
-            st.runCmd(copy.as_ref());
-        } else if (execClicked && !st.consoleBuf.Input().empty()) {
-            keel::String copy = keel::String::from(st.consoleBuf.Input());
-            st.consoleBuf.ClearInput();
-            st.runCmd(copy.as_ref());
+        out.threads.clear();
+        keel::StaticArray<cmdeck::SchedThreadInfo, 48> ths{};
+        const keel::usize nt = cmdeck::sched_list_threads(ths.as_mut_ref());
+        for (keel::usize i = 0u; i < nt; ++i) {
+            cmdeck::shell::DeckThreadInfo ti{};
+            ti.tid = ths[i].tid;
+            ti.name = ths[i].name;
+            switch (ths[i].state) {
+                case cmdeck::SchedThreadState::Ready:   ti.state.assign("Ready"); break;
+                case cmdeck::SchedThreadState::Running: ti.state.assign("Running"); break;
+                case cmdeck::SchedThreadState::Blocked: ti.state.assign("Blocked"); break;
+                case cmdeck::SchedThreadState::Dying:   ti.state.assign("Dying"); break;
+                case cmdeck::SchedThreadState::Exited:  ti.state.assign("Exited"); break;
+            }
+            switch (ths[i].priority) {
+                case cmdeck::SchedPriority::Idle:     ti.priority.assign("Idle"); break;
+                case cmdeck::SchedPriority::Normal:   ti.priority.assign("Normal"); break;
+                case cmdeck::SchedPriority::RealTime: ti.priority.assign("RealTime"); break;
+            }
+            ti.is_idle = ths[i].is_idle;
+            ti.affinity_mask = ths[i].affinity_mask;
+            ti.stack_pages = ths[i].stack_pages;
+            ti.user_pid = ths[i].user_pid;
+            out.threads.push_back(ti);
         }
     }
 
-    // Scrollable Interactive Console
-    {
-        ConsoleOptions copts{};
-        copts.prompt = "cmdeck> ";
-        copts.autoEchoCommand = false;
-        copts.multilineMode = ConsoleMultilineMode::SingleLine;
-        copts.wordWrap = true;
-        copts.width = SizeMode::Stretch;
-        copts.height = SizeMode::Stretch;
-        const auto cres = Console(ui, st.consoleBuf, copts);
-        if (cres.submitted && !cres.submittedCommand.empty()) {
-            st.runCmd(cres.submittedCommand);
+    bool killProcess(keel::u64 pid, keel::String& outMsg) override {
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            if (m_procs[i].used && m_procs[i].pid == pid && !m_procs[i].exited) {
+                m_procs[i].killRequested = true;
+                break;
+            }
+        }
+        const cmdeck::Error e = cmdeck::process_kill_pid(pid);
+        char b[96]{};
+        if (e.is_ok()) {
+            outMsg.assign(keel::format_buf(b, "Kill signal sent to PID {}", pid));
+            return true;
+        }
+        outMsg.assign(keel::format_buf(b, "PID {} not active", pid));
+        return false;
+    }
+
+    void clearFinishedProcesses() override {
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            if (m_procs[i].used && m_procs[i].exited) {
+                if (m_procs[i].handle) {
+                    cmdeck::process_close_handle(m_procs[i].handle);
+                    m_procs[i].handle = nullptr;
+                }
+                m_procs[i] = TrackedProc{};
+            }
         }
     }
 
-    Separator(ui);
+    void readProcessOutput(keel::u64 pid, keel::String& outStdout, keel::String& outStderr) override {
+        outStdout.clear();
+        outStderr.clear();
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            auto& tp = m_procs[i];
+            if (!tp.used || tp.pid != pid) continue;
+            if (tp.handle) {
+                if (auto out_r = cmdeck::process_collect_output(tp.handle); out_r.is_ok()) {
+                    tp.stdoutBuf = keel::move(out_r.value().stdout_text);
+                    tp.stderrBuf = keel::move(out_r.value().stderr_text);
+                }
+            }
+            outStdout = tp.stdoutBuf.clone();
+            outStderr = tp.stderrBuf.clone();
+            return;
+        }
+    }
 
-    // Status bar
-    const auto netSum = dm.network_endpoint_summary(cmdeck::shell::CmdeckRemoteServer::kDefaultPort);
-    Text(ui, keel::format_buf(buf, "GPU: {}  |  NET: {}  |  PCIe: {}",
-                              dm.active_gpu_name(), netSum.as_ref(), dm.pcie_device_count()));
-}
+    void readKernelLog(keel::String& outLog) override {
+        keel::Array<char> lbuf;
+        lbuf.resize(cmdeck::kConsoleLogCapacity, '\0');
+        keel::u64 startSeq = 0u;
+        keel::u64 nextSeq = 0u;
+        const keel::usize n = cmdeck::console_log_read_since(0u, lbuf.as_mut_ref(), startSeq, nextSeq);
+        outLog.assign(keel::StringRef(lbuf.data(), n));
+    }
+
+    bool rescanUsbHotplug(keel::String& outMsg) override {
+        const auto s = m_dm.poll_usb_hotplug();
+        char b[96]{};
+        outMsg.assign(keel::format_buf(b, "USB rescan done (added={}, removed={})", s.added, s.removed));
+        return true;
+    }
+
+    bool applyNetworkIpv4(keel::StringRef spec, keel::String& outMsg) override {
+        const cmdeck::Error e = m_dm.reconfigure_network_ipv4(spec, 3000u);
+        char b[128]{};
+        if (e.is_ok()) {
+            outMsg.assign(keel::format_buf(b, "Network updated: {}", m_dm.ip_string()));
+            return true;
+        }
+        outMsg.assign(keel::format_buf(b, "Network config '{}' failed (code {})", spec, keel::as<keel::i32>(e.code)));
+        return false;
+    }
+
+    bool armBootNext(keel::String& outMsg) override {
+        keel::u64 est = 0u;
+        const cmdeck::Error e = cmdeck::arm_boot_next_self(&est);
+        char b[128]{};
+        if (e.is_ok()) {
+            outMsg.assign(keel::format_buf(b, "BootNext armed (efi_status=0x{:x})", est));
+            return true;
+        }
+        outMsg.assign(keel::format_buf(b, "BootNext arm failed (efi_status=0x{:x})", est));
+        return false;
+    }
+
+    bool clearBootNext(keel::String& outMsg) override {
+        keel::u64 est = 0u;
+        const cmdeck::Error e = cmdeck::clear_boot_next(&est);
+        char b[128]{};
+        if (e.is_ok()) {
+            outMsg.assign(keel::format_buf(b, "BootNext cleared (efi_status=0x{:x})", est));
+            return true;
+        }
+        outMsg.assign(keel::format_buf(b, "BootNext clear failed (efi_status=0x{:x})", est));
+        return false;
+    }
+
+    bool rollbackOtaEfi(keel::String& outMsg) override {
+        auto bak = keel::fs_read_file("/boot/EFI/BOOT/BOOTX64.EFI.BAK");
+        if (bak.is_err()) {
+            outMsg.assign("BOOTX64.EFI.BAK not found");
+            return false;
+        }
+        keel::String peErr;
+        if (!cmdeck::shell::ValidatePeEfiBinary(bak.value().as_ref(), 0x8664u, peErr)) {
+            outMsg = keel::move(peErr);
+            return false;
+        }
+        const cmdeck::Error we = keel::fs_write_file("/boot/EFI/BOOT/BOOTX64.EFI", bak.value().as_ref());
+        if (we.is_err()) {
+            outMsg.assign("Failed to write BOOTX64.EFI");
+            return false;
+        }
+        m_dm.sync_storage();
+        outMsg.assign("Rolled back BOOTX64.EFI from verified .BAK");
+        return true;
+    }
+
+    void requestPowerAction(cmdeck::shell::DeckPowerAction act) noexcept override {
+        m_power = act;
+    }
+
+    bool isHostPreview() const noexcept override { return false; }
+
+    cmdeck::shell::DeckPowerAction pendingPower() const noexcept { return m_power; }
+
+private:
+    keel::usize findOrRecycleSlot() noexcept {
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            if (!m_procs[i].used) return i;
+        }
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            if (m_procs[i].exited) return i;
+        }
+        return 0u;
+    }
+
+    void pollTrackedProcs() noexcept {
+        const keel::u64 nowMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
+        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+            auto& tp = m_procs[i];
+            if (!tp.used || tp.exited || !tp.handle) continue;
+            auto tw = cmdeck::process_try_wait(tp.handle);
+            if (tw.is_ok() && tw.value().has_value()) {
+                tp.exited = true;
+                tp.exitCode = *tw.value();
+                tp.endMs = nowMs;
+                if (auto out_r = cmdeck::process_collect_output(tp.handle); out_r.is_ok()) {
+                    tp.stdoutBuf = keel::move(out_r.value().stdout_text);
+                    tp.stderrBuf = keel::move(out_r.value().stderr_text);
+                }
+            }
+        }
+    }
+
+    cmdeck::DeviceManager& m_dm;
+    keel::StaticArray<TrackedProc, kMaxTrackedProcs> m_procs{};
+    cmdeck::shell::DeckPowerAction m_power = cmdeck::shell::DeckPowerAction::None;
+};
 
 keel::i32 run_selftest(cmdeck::DeviceManager& dm) noexcept {
     keel::println("[CMDECK-SELFTEST] Starting automated verification...");
@@ -555,13 +711,11 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     }
     dm->write_boot_diagnostics("cmdeck", "SwCanvas");
 
-    DeckUiState state{};
-    state.dm = dm.get();
-    state.remote = &remote;
-    state.consoleBuf.AppendInfo("cmdeck OS v0.1 ready. Type 'help', use the prompt below, or click a quick command.");
+    BareDeckBackend backend(*dm);
+    cmdeck::shell::DeckWorkbench workbench(backend);
 
     guikit::MainWindowConfig wcfg{};
-    wcfg.title = "cmdeck OS v0.1";
+    wcfg.title = "cmdeck OS v0.2";
     wcfg.width = 1280;
     wcfg.height = 800;
     wcfg.highDpi = true;
@@ -573,14 +727,11 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
 
     ctx.rc = win.Run([&](guikit::Context& ui) {
         if (cmdeck::shell::GetActiveTtyIndex() == 1u) {
-            g_tty1Shell.pumpLogsAndKeys(*dm, state);
-            if (state.pendingReboot || state.pendingRebootHost || state.pendingPoweroff) {
-                win.Close();
-            }
+            g_tty1Log.pumpLogs();
             return;
         }
-        render_deck_ui(ui, state);
-        if (state.pendingReboot || state.pendingRebootHost || state.pendingPoweroff) {
+        workbench.Render(ui, &win);
+        if (backend.pendingPower() != cmdeck::shell::DeckPowerAction::None) {
             win.Close();
         }
     });
@@ -594,12 +745,11 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     g_dmRef = nullptr;
     dm->shutdown();
 
-    if (state.pendingReboot) {
-        cmdeck::system_reboot_to_self();
-    } else if (state.pendingRebootHost) {
-        cmdeck::system_reboot_to_host();
-    } else if (state.pendingPoweroff) {
-        cmdeck::system_power_off();
+    switch (backend.pendingPower()) {
+        case cmdeck::shell::DeckPowerAction::RebootSelf: cmdeck::system_reboot_to_self(); break;
+        case cmdeck::shell::DeckPowerAction::RebootHost: cmdeck::system_reboot_to_host(); break;
+        case cmdeck::shell::DeckPowerAction::PowerOff:   cmdeck::system_power_off(); break;
+        default: break;
     }
 }
 

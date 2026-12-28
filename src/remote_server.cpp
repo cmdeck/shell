@@ -1,17 +1,18 @@
 #include "cmdeck/shell/remote_server.hpp"
-#include "cmdeck/shell/command_engine.hpp"
 #include "cmdeck/kernel/driver_loader.h"
 
 #include "guikit/app/automation.hpp"
 #include "guikit/app/main_window.hpp"
 #include "keel/format.h"
 #include "keel/json.h"
+#include "keel/static_array.h"
 
 #if defined(KEEL_FREESTANDING)
 #include "cmdeck/kernel/arch.h"
 #include "cmdeck/kernel/console_log.h"
 #include "cmdeck/kernel/laptop_power.h"
 #include "cmdeck/kernel/net_stack.h"
+#include "cmdeck/kernel/process.h"
 #include "cmdeck/kernel/sched.h"
 #include "cmdeck/kernel/vfs.h"
 #endif
@@ -678,8 +679,8 @@ void CmdeckRemoteServer::DispatchRequest(keel::StringRef line, keel::String& out
         HandleDrv(idRaw.as_ref(), method, params, outLine);
         return;
     }
-    if (method == "shell.exec") {
-        HandleShell(idRaw.as_ref(), method, params, outLine);
+    if (method.starts_with("proc.")) {
+        HandleProc(idRaw.as_ref(), method, params, outLine);
         return;
     }
 
@@ -763,6 +764,40 @@ void CmdeckRemoteServer::HandleSys(
     }
     if (method == "sys.deploy_efi") {
         DeployEfiAtomic(m_session, p, idRaw, m_pendingPowerAction, out);
+        return;
+    }
+    if (method == "sys.bootnext") {
+        keel::StringRef action = "status";
+        if (p && p->is_object()) {
+            if (const auto* av = p->find("action"); av && av->is_string() && !av->str_or().empty()) {
+                action = av->str_or();
+            }
+        }
+        bool ok = true;
+        keel::u64 est = 0u;
+        if (action == "arm") {
+            ok = cmdeck::arm_boot_next_self(&est).is_ok();
+        } else if (action == "clear") {
+            ok = cmdeck::clear_boot_next(&est).is_ok();
+        } else if (action != "status") {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32602, "action must be status, arm, or clear", out);
+            return;
+        }
+        const auto st = cmdeck::query_boot_next_status();
+        keel::String res;
+        keel::json::Writer w(res);
+        w.begin_object();
+        w.field("ok", ok);
+        w.field("action", action);
+        w.field("supported", st.supported);
+        w.field("hasBootCurrent", st.has_boot_current);
+        w.field("bootCurrent", keel::as<keel::u64>(st.boot_current));
+        w.field("hasBootNext", st.has_boot_next);
+        w.field("bootNext", keel::as<keel::u64>(st.boot_next));
+        w.field("efiStatus", (action == "status") ? st.last_efi_status : est);
+        w.end_object();
+        w.finish();
+        RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
         return;
     }
     if (method == "sys.reboot" || method == "sys.reboot_host" || method == "sys.power_off") {
@@ -1273,32 +1308,97 @@ void CmdeckRemoteServer::HandleDrv(
     RemoteRpcSession::FormatErrorLine(idRaw, -32601, "Unknown drv.* method", out);
 }
 
-void CmdeckRemoteServer::HandleShell(
+void CmdeckRemoteServer::HandleProc(
     keel::StringRef idRaw,
     keel::StringRef method,
     const void* paramsPtr,
     keel::String& out
 ) {
-    keel::discard(method);
     const auto* p = static_cast<const keel::json::Value*>(paramsPtr);
-    keel::StringRef cmd{};
-    if (p) {
-        if (const auto* cv = p->find("cmd"); cv && cv->is_string()) {
-            cmd = cv->str_or();
+    if (method == "proc.list") {
+        keel::StaticArray<cmdeck::UserProcessInfo, 64> list{};
+        const keel::usize n = cmdeck::process_list_all(list.as_mut_ref());
+        keel::String res;
+        keel::json::Writer w(res);
+        w.begin_object();
+        w.key("processes");
+        w.begin_array();
+        for (keel::usize i = 0u; i < n; ++i) {
+            const auto& pr = list[i];
+            w.begin_object();
+            w.field("pid", pr.pid);
+            w.field("name", pr.name.as_ref());
+            w.field("cwd", pr.cwd.as_ref());
+            w.field("exited", pr.exited);
+            w.field("killRequested", pr.kill_requested);
+            w.field("exitCode", pr.exit_code);
+            w.field("mappedPages", keel::as<keel::u64>(pr.mapped_pages));
+            w.field("stdoutBytes", keel::as<keel::u64>(pr.stdout_bytes));
+            w.field("stderrBytes", keel::as<keel::u64>(pr.stderr_bytes));
+            w.end_object();
         }
+        w.end_array();
+        w.end_object();
+        w.finish();
+        RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
+        return;
     }
-    const auto sr = execute_shell_command(m_session, cmd);
-    if (sr.request_reboot) m_pendingPowerAction.store(1u, keel::MemoryOrder::Release);
-    if (sr.request_reboot_host) m_pendingPowerAction.store(3u, keel::MemoryOrder::Release);
-    if (sr.request_poweroff) m_pendingPowerAction.store(2u, keel::MemoryOrder::Release);
-    keel::String res;
-    keel::json::Writer w(res);
-    w.begin_object();
-    w.field("ok", sr.ok);
-    w.field("output", sr.output.as_ref());
-    w.end_object();
-    w.finish();
-    RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
+    if (method == "proc.kill") {
+        const keel::u64 pid = (p && p->is_object() && p->find("pid")) ? p->find("pid")->u64_or(0u) : 0u;
+        if (pid == 0u) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32602, "Missing pid", out);
+            return;
+        }
+        const keel::Error ke = cmdeck::process_kill_pid(pid);
+        if (ke.is_err()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32040, "Process not found", out);
+            return;
+        }
+        RemoteRpcSession::FormatResultLine(idRaw, "{\"ok\":true}", out);
+        return;
+    }
+    if (method == "proc.run") {
+        keel::StringRef path{};
+        keel::u64 timeoutMs = 5000u;
+        if (p && p->is_object()) {
+            if (const auto* pv = p->find("path"); pv && pv->is_string()) path = pv->str_or();
+            if (const auto* tv = p->find("timeoutMs")) timeoutMs = tv->u64_or(5000u);
+        }
+        if (path.empty()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32602, "Missing path", out);
+            return;
+        }
+        keel::StringRef argv_buf[1] = {path};
+        auto sp = cmdeck::process_spawn_file(path, keel::ArrayRef<keel::StringRef>(argv_buf, 1u));
+        if (sp.is_err()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32041, "Failed to spawn process", out);
+            return;
+        }
+        void* ph = sp.value();
+        const keel::u64 pid = cmdeck::process_handle_pid(ph);
+        auto wr = cmdeck::process_wait_for_ms(ph, timeoutMs);
+        auto out_r = cmdeck::process_collect_output(ph);
+        cmdeck::process_close_handle(ph);
+        keel::String res;
+        keel::json::Writer w(res);
+        w.begin_object();
+        w.field("ok", wr.is_ok() && wr.value() == 0);
+        w.field("pid", pid);
+        w.field("timedOut", wr.is_err());
+        w.field("exitCode", wr.is_ok() ? wr.value() : -1);
+        if (out_r.is_ok()) {
+            w.field("stdout", out_r.value().stdout_text.as_ref());
+            w.field("stderr", out_r.value().stderr_text.as_ref());
+        } else {
+            w.field("stdout", "");
+            w.field("stderr", "");
+        }
+        w.end_object();
+        w.finish();
+        RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
+        return;
+    }
+    RemoteRpcSession::FormatErrorLine(idRaw, -32601, "Unknown proc.* method", out);
 }
 
 #endif // KEEL_FREESTANDING

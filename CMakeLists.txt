@@ -5,7 +5,7 @@ option(CMDECK_SHELL_BUILD_TESTS "Build cmdeck_shell host unit tests" ${PROJECT_I
 option(CMDECK_SHELL_WITH_HIGHWAY "Enable Highway SIMD in wc_presenter" ON)
 
 set(CMDECK_SHELL_LIB_SOURCES
-    src/command_engine.cpp
+    src/deck_workbench.cpp
     src/input_keymap.cpp
     src/remote_server.cpp
     src/wc_presenter.cpp
@@ -51,10 +51,67 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
         )
     endif()
 else()
+    if(TARGET numkit::nk_lang AND TARGET numkit::nk_ui)
+        add_library(cmdeck_shell_nk STATIC src/nk_session_host.cpp)
+        add_library(cmdeck::shell_nk ALIAS cmdeck_shell_nk)
+        target_compile_features(cmdeck_shell_nk PUBLIC cxx_std_20)
+        target_include_directories(cmdeck_shell_nk PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        )
+        target_link_libraries(cmdeck_shell_nk PUBLIC cmdeck::shell numkit::nk_lang numkit::nk_ui)
+        if(COMMAND keel_enforce_guidelines)
+            keel_enforce_guidelines(cmdeck_shell_nk
+                SCOPE ALL
+                BAN_STL ON
+                BAN_RAW_INTS ALL
+                BAN_RAW_FLOATS ALL
+                BAN_ARITHMETIC_STATIC_CAST ALL
+                BAN_VOID_CAST ALL
+                ALLOW_STDEXCEPT OFF
+                ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
+                SCAN_DIRS
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include/cmdeck/shell/nk_session_host.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/nk_session_host.cpp"
+                WARNINGS ON
+                WARNINGS_AS_ERRORS OFF
+            )
+        endif()
+    endif()
+
+    if(TARGET guikit::native AND TARGET cmdeck_shell_nk)
+        add_executable(cmdeck_shell_host src/host_preview_main.cpp)
+        target_compile_features(cmdeck_shell_host PRIVATE cxx_std_20)
+        target_link_libraries(cmdeck_shell_host PRIVATE cmdeck::shell cmdeck::shell_nk guikit::native)
+        if(TARGET keel::imagefile)
+            target_link_libraries(cmdeck_shell_host PRIVATE keel::imagefile)
+            target_compile_definitions(cmdeck_shell_host PRIVATE CMDECK_SHELL_HOST_HAS_IMAGEFILE=1)
+        endif()
+        if(COMMAND keel_enforce_guidelines)
+            keel_enforce_guidelines(cmdeck_shell_host
+                SCOPE ALL
+                BAN_STL ON
+                BAN_RAW_INTS ALL
+                BAN_RAW_FLOATS ALL
+                BAN_ARITHMETIC_STATIC_CAST ALL
+                BAN_VOID_CAST ALL
+                ALLOW_STDEXCEPT OFF
+                ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
+                SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src/host_preview_main.cpp"
+                WARNINGS ON
+                WARNINGS_AS_ERRORS OFF
+            )
+        endif()
+    endif()
+
     if(CMDECK_SHELL_BUILD_TESTS)
         enable_testing()
         add_executable(test_shell_host tests/test_shell_host.cpp)
         target_link_libraries(test_shell_host PRIVATE cmdeck::shell)
+        if(TARGET cmdeck_shell_nk)
+            target_link_libraries(test_shell_host PRIVATE cmdeck::shell_nk)
+            target_compile_definitions(test_shell_host PRIVATE CMDECK_SHELL_HAS_NK=1)
+        endif()
         add_test(NAME test_shell_host COMMAND test_shell_host)
         if(COMMAND keel_enforce_guidelines)
             keel_enforce_guidelines(cmdeck_shell
@@ -65,6 +122,7 @@ else()
                 BAN_ARITHMETIC_STATIC_CAST ALL
                 BAN_VOID_CAST ALL
                 ALLOW_STDEXCEPT OFF
+                ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
                 HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
                 SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
                 STANDALONE_HEADERS ON
@@ -80,6 +138,7 @@ else()
                 BAN_ARITHMETIC_STATIC_CAST ALL
                 BAN_VOID_CAST ALL
                 ALLOW_STDEXCEPT OFF
+                ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
                 SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/tests"
                 WARNINGS ON
                 WARNINGS_AS_ERRORS OFF

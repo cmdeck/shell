@@ -27,7 +27,7 @@ namespace cmdeck::shell {
 #if defined(KEEL_FREESTANDING)
 
 /// Bare-metal TCP + UDP network debug & GUI automation server (default port 7777).
-/// Serves NDJSON JSON-RPC 2.0 requests for `sys.*`, `hw.*`, `gpu.*`, `fs.*`, `ota.*`, `drv.*`, `shell.exec`, and
+/// Serves NDJSON JSON-RPC 2.0 requests for `sys.*`, `hw.*`, `gpu.*`, `fs.*`, `ota.*`, `drv.*`, `proc.*`, and
 /// forwards `ui.*`, `input.*`, `action.*`, `app.*`, `gpu.compare_sw` to the bound `guikit::MainWindow`.
 class CmdeckRemoteServer {
 public:
@@ -61,7 +61,7 @@ private:
     void HandleFs(keel::StringRef idRaw, keel::StringRef method, const void* paramsPtr, keel::String& out);
     void HandleOta(keel::StringRef idRaw, keel::StringRef method, const void* paramsPtr, keel::String& out);
     void HandleDrv(keel::StringRef idRaw, keel::StringRef method, const void* paramsPtr, keel::String& out);
-    void HandleShell(keel::StringRef idRaw, keel::StringRef method, const void* paramsPtr, keel::String& out);
+    void HandleProc(keel::StringRef idRaw, keel::StringRef method, const void* paramsPtr, keel::String& out);
 
     cmdeck::DeviceManager* m_session{nullptr};
     keel::FixedString<48> m_appName{"guikit_bare"};

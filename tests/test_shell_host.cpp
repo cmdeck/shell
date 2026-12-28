@@ -1,10 +1,14 @@
-#include "cmdeck/shell/command_engine.hpp"
+#include "cmdeck/shell/deck_workbench.hpp"
 #include "cmdeck/shell/input_keymap.hpp"
 #include "cmdeck/shell/remote_server.hpp"
 #include "cmdeck/shell/wc_presenter.hpp"
+#if defined(CMDECK_SHELL_HAS_NK)
+#include "cmdeck/shell/nk_session_host.hpp"
+#endif
 #include "keel/array.h"
 #include "keel/core.h"
 #include "keel/format.h"
+#include "keel/fs.h"
 
 namespace {
 
@@ -37,24 +41,32 @@ keel::i32 main() {
         else { ++failed; keel::println("[FAIL] {}", name); }
     };
 
-    const auto helpRes = execute_shell_command(nullptr, "help");
-    check(helpRes.ok && helpRes.output.as_ref().find("loaddrv") != keel::kInvalidIndex, "shell.help");
-    check(!execute_shell_command(nullptr, "lsmod").ok, "shell.lsmod_rejected");
-    check(!execute_shell_command(nullptr, "insmod diag.drv").ok, "shell.insmod_rejected");
-    check(execute_shell_command(nullptr, "clear").request_clear, "shell.clear_flag");
-    check(execute_shell_command(nullptr, "dmesg").ok, "shell.dmesg_ok");
-    check(execute_shell_command(nullptr, "bootwin").request_reboot_host, "shell.bootwin_flag");
-    check(execute_shell_command(nullptr, "bootnext").ok, "shell.bootnext_ok");
+    // Shortcuts persistence round-trip & defaults.
+    keel::Array<DeckShortcut> defaults;
+    BuildDefaultShortcuts(defaults);
+    check(defaults.size() >= 4u, "shortcuts.defaults_nonempty");
+    const keel::String ser = SerializeShortcutsConfig(defaults.as_ref());
+    keel::Array<DeckShortcut> parsed;
+    ParseShortcutsConfig(ser.as_ref(), parsed);
+    check(parsed.size() == defaults.size(), "shortcuts.roundtrip_count");
+    check(parsed[0].title.as_ref() == defaults[0].title.as_ref(), "shortcuts.roundtrip_title");
+    check(parsed[0].target.as_ref() == defaults[0].target.as_ref(), "shortcuts.roundtrip_target");
 
-    const auto unameRes = execute_shell_command(nullptr, "uname");
-    check(unameRes.ok && unameRes.output.as_ref().find("*.drv") != keel::kInvalidIndex, "shell.uname");
+    // Monogram & PCIe class helpers.
+    check(MakeAppMonogram("Spectrum Monitor").as_ref() == "SM", "workbench.monogram_sm");
+    check(ClassifyPcieClass(0x01u, 0x08u) == "NVMe Storage", "workbench.pcie_nvme");
+    check(ClassifyPcieClass(0x02u, 0x00u) == "Ethernet NIC", "workbench.pcie_nic");
 
-    const auto nkRes = execute_shell_command(nullptr, "run /data/scripts/welcome.nk");
-    check(nkRes.ok && nkRes.output.as_ref().find("NumKit") != keel::kInvalidIndex, "shell.nk_recognized");
+    // Binary hex vs text preview helper.
+    const keel::StringRef sampleTxt = "hello cmdeck";
+    const keel::String pvTxt = FormatPreviewTextOrHex(
+        keel::ByteRef(reinterpret_cast<const keel::u8*>(sampleTxt.data()), sampleTxt.size()));
+    check(pvTxt.as_ref() == sampleTxt, "preview.text");
+    const keel::u8 binSample[4] = {0x7Fu, 'E', 'L', 'F'};
+    const keel::String pvBin = FormatPreviewTextOrHex(keel::ByteRef(binSample, 4u));
+    check(pvBin.as_ref().find("7f 45 4c 46") != keel::kInvalidIndex, "preview.hex");
 
-    const auto rebRes = execute_shell_command(nullptr, "reboot");
-    check(rebRes.ok && rebRes.request_reboot, "shell.reboot_flag");
-
+    // Keymap checks.
     check(BareInputTranslator::MapUsbHidUsageToKey(0x04u) == Key::A, "keymap.usb_a");
     check(BareInputTranslator::MapPs2ScancodeToKey(0x1Eu, false) == Key::A, "keymap.ps2_a");
 
@@ -74,6 +86,66 @@ keel::i32 main() {
     check(!ValidatePeEfiBinary(peX64.as_ref(), 0xAA64u, peErr), "ota.pe_reject_wrong_machine");
     check(!ValidatePeEfiBinary(peSmall.as_ref(), 0x8664u, peErr), "ota.pe_reject_truncated");
     check(!ValidatePeEfiBinary(peBadMz.as_ref(), 0x8664u, peErr), "ota.pe_reject_bad_mz");
+
+#if defined(CMDECK_SHELL_HAS_NK)
+    auto tmpDir = keel::fs_create_temp_dir("cmdeck_nk_test_");
+    if (tmpDir.is_ok()) {
+        struct TestOsProvider final : INkOsProvider {
+            keel::Optional<keel::i32> temp = 42;
+            keel::String uname() const override { return keel::String::from("cmdeck-test-os"); }
+            keel::Optional<keel::i32> cpuTempC() const noexcept override { return temp; }
+        };
+        TestOsProvider osProv;
+        NkSessionHost nk(tmpDir.value().as_ref(), osProv);
+
+        const keel::String pkgDir = keel::path_join(tmpDir.value().as_ref(), "data/numkit/packages/deck_test_pkg");
+        keel::discard(keel::fs_create_dirs(pkgDir.as_ref()));
+        keel::discard(keel::fs_write_text(
+            keel::path_join(pkgDir.as_ref(), "mod.nk").as_ref(),
+            "pub greet = fn() str { return \"hello-from-pkg\"; }\n"));
+
+        keel::String out;
+        bool isErr = false;
+        keel::u64 appId = 0u;
+        check(nk.evalReplLine("x = 21", out, isErr, appId) && !isErr, "nk.repl_assign_x");
+        check(nk.evalReplLine("x * 2", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "nk.repl_persists_x");
+        check(nk.evalReplLine("x = \"ok\"", out, isErr, appId) && !isErr && out.as_ref().find("ok") != keel::kInvalidIndex,
+              "nk.repl_retype_x");
+        check(nk.evalReplLine("Pt = struct { a: f64; b: f64; sum = fn(self) f64 { return self.a + self.b; } }", out, isErr, appId) && !isErr,
+              "nk.repl_define_struct");
+        check(nk.evalReplLine("p = Pt(10.0, 32.0)", out, isErr, appId) && !isErr, "nk.repl_construct_struct");
+        check(nk.evalReplLine("p.sum()", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "nk.repl_struct_method");
+        check(nk.evalReplLine("os = use(\"os\")", out, isErr, appId) && !isErr, "nk.repl_use_os");
+        check(nk.evalReplLine("os.uname()", out, isErr, appId) && !isErr && out.as_ref().find("cmdeck-test-os") != keel::kInvalidIndex,
+              "nk.repl_os_uname");
+        check(nk.evalReplLine("os.cpuTempC()", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "nk.repl_os_temp");
+        osProv.temp = keel::kNullOpt;
+        check(nk.evalReplLine("os.cpuTempC() == none", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
+              "nk.repl_os_temp_none");
+        check(nk.evalReplLine("mem = os.memory()", out, isErr, appId) && !isErr, "nk.repl_os_memory_struct");
+        check(nk.evalReplLine("mem.totalMib >= 0", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
+              "nk.repl_os_memory_field");
+        check(nk.evalReplLine("net = os.network()", out, isErr, appId) && !isErr, "nk.repl_os_network_struct");
+        check(nk.evalReplLine("net.up == false", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
+              "nk.repl_os_network_field");
+        check(nk.evalReplLine("os.kill(.pid = 101)", out, isErr, appId) && !isErr, "nk.repl_os_named_arg");
+        check(!nk.evalReplLine("os.kill(.bad = 101)", out, isErr, appId) && isErr, "nk.repl_os_unknown_named_arg");
+        check(!nk.evalReplLine("os.kill(\"bad\")", out, isErr, appId) && isErr, "nk.repl_os_static_typecheck");
+        check(NkSessionHost::isIncompleteInput("add2 = fn(x: i64) i64 {"), "nk.repl_incomplete_open_brace");
+        check(!NkSessionHost::isIncompleteInput("add2 = fn(x: i64) i64 { return x + 2; }"), "nk.repl_complete_fn");
+        check(nk.evalReplLine("d = use(\"deck_test_pkg\")", out, isErr, appId) && !isErr, "nk.repl_use_pkg");
+        check(nk.evalReplLine("d.greet()", out, isErr, appId) && !isErr && out.as_ref().find("hello-from-pkg") != keel::kInvalidIndex,
+              "nk.repl_pkg_call");
+        nk.resetRepl();
+        check(!nk.evalReplLine("x + 1", out, isErr, appId) && isErr, "nk.repl_reset_clears_vars");
+        keel::discard(keel::fs_remove_all(tmpDir.value().as_ref()));
+    } else {
+        check(false, "nk.temp_dir");
+    }
+#endif
 
     keel::println("cmdeck test_shell_host: passed={} failed={}", passed, failed);
     return (failed == 0u) ? 0 : 1;

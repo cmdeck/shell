@@ -1,0 +1,8 @@
+﻿build*/
+_deps/
+*.img
+*.efi
+*.kmod
+*.app
+.vs/
+CMakeUserPresets.json

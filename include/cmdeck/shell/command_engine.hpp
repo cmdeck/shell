@@ -12,7 +12,9 @@ namespace cmdeck::shell {
 struct ShellExecResult {
     bool ok = true;
     bool request_reboot = false;
+    bool request_reboot_host = false;
     bool request_poweroff = false;
+    bool request_clear = false;
     String output{};
 };
 

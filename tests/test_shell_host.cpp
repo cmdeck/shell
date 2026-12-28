@@ -41,6 +41,10 @@ keel::i32 main() {
     check(helpRes.ok && helpRes.output.as_ref().find("loaddrv") != keel::kInvalidIndex, "shell.help");
     check(!execute_shell_command(nullptr, "lsmod").ok, "shell.lsmod_rejected");
     check(!execute_shell_command(nullptr, "insmod diag.drv").ok, "shell.insmod_rejected");
+    check(execute_shell_command(nullptr, "clear").request_clear, "shell.clear_flag");
+    check(execute_shell_command(nullptr, "dmesg").ok, "shell.dmesg_ok");
+    check(execute_shell_command(nullptr, "bootwin").request_reboot_host, "shell.bootwin_flag");
+    check(execute_shell_command(nullptr, "bootnext").ok, "shell.bootnext_ok");
 
     const auto unameRes = execute_shell_command(nullptr, "uname");
     check(unameRes.ok && unameRes.output.as_ref().find("*.drv") != keel::kInvalidIndex, "shell.uname");

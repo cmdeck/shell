@@ -475,6 +475,8 @@ void CmdeckRemoteServer::ServerLoop() noexcept {
     };
 
     auto closeAllAndShutdownPower = [&](keel::u8 powerAct) noexcept {
+        // Allow the final JSON-RPC response packet to flush onto the wire before closing TCP.
+        cmdeck::sched_sleep_ns(150000000ULL);
         for (keel::usize ci = 0u; ci < kMaxClients; ++ci) {
             closeClientSlot(clients[ci]);
         }
@@ -483,9 +485,11 @@ void CmdeckRemoteServer::ServerLoop() noexcept {
         if (wakeRead != cmdeck::kInvalidNetHandle) keel::discard(net.wake_pipe_close(wakeRead));
         if (wakeWrite != cmdeck::kInvalidNetHandle) keel::discard(net.wake_pipe_close(wakeWrite));
         m_wakeWriteHandle = cmdeck::kInvalidNetHandle;
-        cmdeck::sched_sleep_ns(150000000ULL);
+        cmdeck::sched_sleep_ns(50000000ULL);
         if (powerAct == 1u) {
-            cmdeck::system_reboot();
+            cmdeck::system_reboot_to_self();
+        } else if (powerAct == 3u) {
+            cmdeck::system_reboot_to_host();
         } else {
             cmdeck::system_power_off();
         }
@@ -761,12 +765,15 @@ void CmdeckRemoteServer::HandleSys(
         DeployEfiAtomic(m_session, p, idRaw, m_pendingPowerAction, out);
         return;
     }
-    if (method == "sys.reboot" || method == "sys.power_off") {
+    if (method == "sys.reboot" || method == "sys.reboot_host" || method == "sys.power_off") {
         if (m_session) {
             m_session->flush_boot_log();
             m_session->sync_storage();
         }
-        m_pendingPowerAction.store((method == "sys.reboot") ? keel::u8{1u} : keel::u8{2u}, keel::MemoryOrder::Release);
+        const keel::u8 act = (method == "sys.reboot") ? keel::u8{1u}
+                           : (method == "sys.reboot_host") ? keel::u8{3u}
+                                                           : keel::u8{2u};
+        m_pendingPowerAction.store(act, keel::MemoryOrder::Release);
         RemoteRpcSession::FormatResultLine(idRaw, "{\"ok\":true}", out);
         return;
     }
@@ -1282,6 +1289,7 @@ void CmdeckRemoteServer::HandleShell(
     }
     const auto sr = execute_shell_command(m_session, cmd);
     if (sr.request_reboot) m_pendingPowerAction.store(1u, keel::MemoryOrder::Release);
+    if (sr.request_reboot_host) m_pendingPowerAction.store(3u, keel::MemoryOrder::Release);
     if (sr.request_poweroff) m_pendingPowerAction.store(2u, keel::MemoryOrder::Release);
     keel::String res;
     keel::json::Writer w(res);

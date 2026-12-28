@@ -21,6 +21,7 @@
 #include "guikit/guikit.hpp"
 #include "guikit/app/main_window.hpp"
 #include "guikit/sw.hpp"
+#include "guikit/views/console.hpp"
 #include "keel/atomic.h"
 #include "keel/format.h"
 #include "keel/smart_ptr.h"
@@ -180,20 +181,24 @@ struct Tty1ShellState {
                     ++histCount;
                     histPos = histCount;
                     const auto sr = cmdeck::shell::execute_shell_command(&dm, line.as_ref());
-                    uiState.consoleOut.append("cmdeck> ");
-                    uiState.consoleOut.append(line.as_ref());
-                    uiState.consoleOut.push_back('\n');
-                    uiState.consoleOut.append(sr.output.as_ref());
-                    if (uiState.consoleOut.size() > 8192u) {
-                        const keel::usize drop = uiState.consoleOut.size() - 6144u;
-                        keel::String trimmed = keel::String::from(uiState.consoleOut.as_ref().substr(drop));
-                        uiState.consoleOut = keel::move(trimmed);
-                    }
-                    if (!sr.output.empty()) {
-                        g_tty1Console.write(sr.output.as_ref());
-                        if (sr.output.back() != '\n') g_tty1Console.write("\n");
+                    if (sr.request_clear) {
+                        uiState.consoleBuf.Clear();
+                        resetScreen();
+                    } else {
+                        uiState.consoleBuf.AppendCommand("cmdeck# ", line.as_ref());
+                        if (!sr.output.empty()) {
+                            if (sr.ok) {
+                                uiState.consoleBuf.AppendOutput(sr.output.as_ref());
+                            } else {
+                                uiState.consoleBuf.AppendError(sr.output.as_ref());
+                            }
+                            g_tty1Console.write(sr.output.as_ref());
+                            if (sr.output.back() != '\n') g_tty1Console.write("\n");
+                        }
+                        uiState.consoleBuf.ScrollToBottom();
                     }
                     if (sr.request_reboot) uiState.pendingReboot = true;
+                    if (sr.request_reboot_host) uiState.pendingRebootHost = true;
                     if (sr.request_poweroff) uiState.pendingPoweroff = true;
                 }
                 line.clear();
@@ -284,23 +289,37 @@ struct DeckUiState {
     cmdeck::DeviceManager* dm = nullptr;
     cmdeck::shell::CmdeckRemoteServer* remote = nullptr;
     keel::String cmdInput{};
-    keel::String consoleOut{};
+    guikit::ConsoleBuffer consoleBuf{};
     bool pendingReboot = false;
+    bool pendingRebootHost = false;
     bool pendingPoweroff = false;
 
-    void runCmd(keel::StringRef cmd) {
-        if (cmd.empty()) return;
-        consoleOut.append("cmdeck> ");
-        consoleOut.append(cmd);
-        consoleOut.push_back('\n');
-        const auto sr = cmdeck::shell::execute_shell_command(dm, cmd);
-        consoleOut.append(sr.output.as_ref());
-        if (consoleOut.size() > 8192u) {
-            const keel::usize drop = consoleOut.size() - 6144u;
-            keel::String trimmed = keel::String::from(consoleOut.as_ref().substr(drop));
-            consoleOut = keel::move(trimmed);
+    void runCmd(keel::StringRef rawCmd) {
+        keel::StringRef cmd = rawCmd;
+        while (!cmd.empty() && (cmd.front() == ' ' || cmd.front() == '\t' || cmd.front() == '\r' || cmd.front() == '\n')) {
+            cmd.remove_prefix(1u);
         }
+        while (!cmd.empty() && (cmd.back() == ' ' || cmd.back() == '\t' || cmd.back() == '\r' || cmd.back() == '\n')) {
+            cmd.remove_suffix(1u);
+        }
+        if (cmd.empty()) return;
+        const auto sr = cmdeck::shell::execute_shell_command(dm, cmd);
+        if (sr.request_clear) {
+            consoleBuf.Clear();
+            return;
+        }
+        consoleBuf.AppendCommand("cmdeck> ", cmd);
+        consoleBuf.PushHistory(cmd);
+        if (!sr.output.empty()) {
+            if (sr.ok) {
+                consoleBuf.AppendOutput(sr.output.as_ref());
+            } else {
+                consoleBuf.AppendError(sr.output.as_ref());
+            }
+        }
+        consoleBuf.ScrollToBottom();
         if (sr.request_reboot) pendingReboot = true;
+        if (sr.request_reboot_host) pendingRebootHost = true;
         if (sr.request_poweroff) pendingPoweroff = true;
     }
 };
@@ -365,13 +384,18 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
     // Quick Action Bar
     {
         auto acts = Row(ui, RowOptions{.gap = 8.0f, .height = AxisSize::Fit()});
+        if (Button(ui, ButtonOptions{.text = "help"}).clicked) st.runCmd("help");
         if (Button(ui, ButtonOptions{.text = "mounts"}).clicked) st.runCmd("mounts");
         if (Button(ui, ButtonOptions{.text = "lsusb"}).clicked) st.runCmd("lsusb");
         if (Button(ui, ButtonOptions{.text = "lspci"}).clicked) st.runCmd("lspci");
         if (Button(ui, ButtonOptions{.text = "lsdrv"}).clicked) st.runCmd("lsdrv");
+        if (Button(ui, ButtonOptions{.text = "dmesg"}).clicked) st.runCmd("dmesg");
         if (Button(ui, ButtonOptions{.text = "ls /data/apps"}).clicked) st.runCmd("ls /data/apps");
         if (Button(ui, ButtonOptions{.text = "run hello"}).clicked) st.runCmd("run hello");
         if (Button(ui, ButtonOptions{.text = "ip"}).clicked) st.runCmd("ip");
+        if (Button(ui, ButtonOptions{.text = "bootnext"}).clicked) st.runCmd("bootnext");
+        if (Button(ui, ButtonOptions{.text = "bootwin"}).clicked) st.runCmd("bootwin");
+        if (Button(ui, ButtonOptions{.text = "clear"}).clicked) st.runCmd("clear");
     }
 
     // Interactive Command Bar
@@ -379,17 +403,33 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
         auto cmdRow = Row(ui, RowOptions{.gap = 8.0f, .height = AxisSize::Fit()});
         const auto inp = InputField(ui, st.cmdInput,
                                     InputFieldOptions{.placeholder = "Enter shell command (help, run hello, loaddrv ...)"});
-        if (Button(ui, ButtonOptions{.text = "Exec", .variant = UiVariant::Primary}).clicked || inp.submitted) {
+        const bool execClicked = Button(ui, ButtonOptions{.text = "Exec", .variant = UiVariant::Primary}).clicked;
+        if ((execClicked || inp.submitted) && !st.cmdInput.empty()) {
             keel::String copy = keel::String::from(st.cmdInput.as_ref());
             st.cmdInput.clear();
+            st.runCmd(copy.as_ref());
+        } else if (execClicked && !st.consoleBuf.Input().empty()) {
+            keel::String copy = keel::String::from(st.consoleBuf.Input());
+            st.consoleBuf.ClearInput();
             st.runCmd(copy.as_ref());
         }
     }
 
-    // Console output
-    Text(ui, st.consoleOut.as_ref(), TextOptions{.role = TextRole::BodySmall});
+    // Scrollable Interactive Console
+    {
+        ConsoleOptions copts{};
+        copts.prompt = "cmdeck> ";
+        copts.autoEchoCommand = false;
+        copts.multilineMode = ConsoleMultilineMode::SingleLine;
+        copts.wordWrap = true;
+        copts.width = SizeMode::Stretch;
+        copts.height = SizeMode::Stretch;
+        const auto cres = Console(ui, st.consoleBuf, copts);
+        if (cres.submitted && !cres.submittedCommand.empty()) {
+            st.runCmd(cres.submittedCommand);
+        }
+    }
 
-    Spacer(ui);
     Separator(ui);
 
     // Status bar
@@ -431,6 +471,31 @@ keel::i32 run_selftest(cmdeck::DeviceManager& dm) noexcept {
     if (out_r.value().stdout_text.as_ref().find("Hello from cmdeck Ring-3 hello.app!") == keel::kInvalidIndex) {
         keel::println("[CMDECK-SELFTEST] FAIL: unexpected hello.app stdout");
         return 6;
+    }
+    const auto bn0 = cmdeck::query_boot_next_status();
+    if (bn0.supported && bn0.has_boot_current) {
+        keel::u64 est = 0u;
+        if (cmdeck::arm_boot_next_self(&est).is_err()) {
+            keel::println("[CMDECK-SELFTEST] FAIL: arm_boot_next_self efi_status=0x{:x}", est);
+            return 7;
+        }
+        const auto bn1 = cmdeck::query_boot_next_status();
+        if (!bn1.has_boot_next || bn1.boot_next != bn0.boot_current) {
+            keel::println("[CMDECK-SELFTEST] FAIL: BootNext readback mismatch armed={} got=0x{:04x} want=0x{:04x}",
+                          bn1.has_boot_next ? "yes" : "no", bn1.boot_next, bn0.boot_current);
+            return 8;
+        }
+        if (cmdeck::clear_boot_next(&est).is_err()) {
+            keel::println("[CMDECK-SELFTEST] FAIL: clear_boot_next efi_status=0x{:x}", est);
+            return 9;
+        }
+        const auto bn2 = cmdeck::query_boot_next_status();
+        if (bn2.has_boot_next) {
+            keel::println("[CMDECK-SELFTEST] FAIL: BootNext still present after clear");
+            return 10;
+        }
+        keel::println("[CMDECK-SELFTEST] UEFI Runtime BootNext round-trip OK (BootCurrent=0x{:04x})",
+                      bn0.boot_current);
     }
     keel::println("[CMDECK-SELFTEST] ALL CHECKS PASSED");
     return 0;
@@ -493,7 +558,7 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     DeckUiState state{};
     state.dm = dm.get();
     state.remote = &remote;
-    state.consoleOut.assign("cmdeck OS v0.1 ready. Type 'help' or click a quick command.\n");
+    state.consoleBuf.AppendInfo("cmdeck OS v0.1 ready. Type 'help', use the prompt below, or click a quick command.");
 
     guikit::MainWindowConfig wcfg{};
     wcfg.title = "cmdeck OS v0.1";
@@ -509,13 +574,13 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     ctx.rc = win.Run([&](guikit::Context& ui) {
         if (cmdeck::shell::GetActiveTtyIndex() == 1u) {
             g_tty1Shell.pumpLogsAndKeys(*dm, state);
-            if (state.pendingReboot || state.pendingPoweroff) {
+            if (state.pendingReboot || state.pendingRebootHost || state.pendingPoweroff) {
                 win.Close();
             }
             return;
         }
         render_deck_ui(ui, state);
-        if (state.pendingReboot || state.pendingPoweroff) {
+        if (state.pendingReboot || state.pendingRebootHost || state.pendingPoweroff) {
             win.Close();
         }
     });
@@ -530,7 +595,9 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     dm->shutdown();
 
     if (state.pendingReboot) {
-        cmdeck::system_reboot();
+        cmdeck::system_reboot_to_self();
+    } else if (state.pendingRebootHost) {
+        cmdeck::system_reboot_to_host();
     } else if (state.pendingPoweroff) {
         cmdeck::system_power_off();
     }

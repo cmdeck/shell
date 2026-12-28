@@ -1,10 +1,12 @@
 #include "cmdeck/shell/command_engine.hpp"
 
 #include "cmdeck/abi/extensions.h"
+#include "cmdeck/kernel/laptop_power.h"
 #include "keel/format.h"
 #include "keel/static_array.h"
 
 #if defined(KEEL_FREESTANDING)
+#include "cmdeck/kernel/console_log.h"
 #include "cmdeck/kernel/device_manager.h"
 #include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/process.h"
@@ -63,11 +65,99 @@ ShellExecResult execute_shell_command(DeviceManager* dm, StringRef cmdline) {
             "  lsusb             List USB devices\n"
             "  lsdrv             List loaded signed .drv drivers\n"
             "  loaddrv <drv>     Load signed .drv driver\n"
+            "  dmesg             Show kernel boot & hardware log\n"
+            "  clear             Clear console output\n"
             "  ip [cidr|dhcp]    Show or configure IPv4 address\n"
             "  run <app|script>  Run Ring-3 .app or inspect .nk script\n"
-            "  reboot            Reboot machine\n"
+            "  bootnext [arm|clear] Show, arm, or clear UEFI BootNext\n"
+            "  reboot            Reboot back into cmdeck (arms BootNext)\n"
+            "  bootwin           Reboot into default BIOS OS / Windows\n"
             "  poweroff          Power off machine\n"
         );
+        return res;
+    }
+
+    if (cmd == "clear") {
+        res.request_clear = true;
+        return res;
+    }
+
+    if (cmd == "bootwin") {
+        res.request_reboot_host = true;
+        res.output.assign("Rebooting into default host OS...\n");
+        return res;
+    }
+
+    if (cmd == "bootnext") {
+        char buf[256]{};
+        const StringRef sub = pop_token(rest);
+        if (sub.empty() || sub == "status") {
+            const auto st = cmdeck::query_boot_next_status();
+            res.output.append(format_buf(
+                buf,
+                "supported={} BootCurrent=0x{:04x} (valid={}) BootNext=0x{:04x} (armed={}) efi_status=0x{:x}\n",
+                st.supported ? "yes" : "no",
+                st.boot_current,
+                st.has_boot_current ? "yes" : "no",
+                st.boot_next,
+                st.has_boot_next ? "yes" : "no",
+                st.last_efi_status
+            ));
+            return res;
+        }
+        if (sub == "arm") {
+            u64 est = 0u;
+            const Error e = cmdeck::arm_boot_next_self(&est);
+            if (e.is_err()) {
+                res.ok = false;
+                res.output.append(format_buf(buf, "bootnext arm failed: code={} efi_status=0x{:x}\n",
+                                             as<i32>(e.code), est));
+                return res;
+            }
+            const auto rb = cmdeck::query_boot_next_status();
+            res.output.append(format_buf(
+                buf,
+                "Armed BootNext=0x{:04x} (readback armed={}, val=0x{:04x}, efi_status=0x{:x})\n",
+                rb.boot_current,
+                rb.has_boot_next ? "yes" : "no",
+                rb.boot_next,
+                est
+            ));
+            return res;
+        }
+        if (sub == "clear") {
+            u64 est = 0u;
+            const Error e = cmdeck::clear_boot_next(&est);
+            if (e.is_err()) {
+                res.ok = false;
+                res.output.append(format_buf(buf, "bootnext clear failed: code={} efi_status=0x{:x}\n",
+                                             as<i32>(e.code), est));
+                return res;
+            }
+            res.output.append(format_buf(buf, "BootNext cleared (efi_status=0x{:x})\n", est));
+            return res;
+        }
+        res.ok = false;
+        res.output.assign("usage: bootnext [status|arm|clear]\n");
+        return res;
+    }
+
+    if (cmd == "dmesg" || cmd == "logs") {
+#if defined(KEEL_FREESTANDING)
+        Array<char> lbuf{};
+        lbuf.resize(kConsoleLogCapacity, '\0');
+        u64 start_seq = 0u;
+        u64 next_seq = 0u;
+        const usize n = console_log_read_since(0u, lbuf.as_mut_ref(), start_seq, next_seq);
+        if (n > 0u) {
+            res.output.assign(StringRef(lbuf.data(), n));
+            if (res.output.back() != '\n') res.output.push_back('\n');
+        } else {
+            res.output.assign("(kernel log empty)\n");
+        }
+#else
+        res.output.assign("dmesg: host build\n");
+#endif
         return res;
     }
 

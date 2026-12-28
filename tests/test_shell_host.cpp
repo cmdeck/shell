@@ -38,10 +38,12 @@ keel::i32 main() {
     };
 
     const auto helpRes = execute_shell_command(nullptr, "help");
-    check(helpRes.ok && helpRes.output.as_ref().find("insmod") != keel::kInvalidIndex, "shell.help");
+    check(helpRes.ok && helpRes.output.as_ref().find("loaddrv") != keel::kInvalidIndex, "shell.help");
+    check(!execute_shell_command(nullptr, "lsmod").ok, "shell.lsmod_rejected");
+    check(!execute_shell_command(nullptr, "insmod diag.drv").ok, "shell.insmod_rejected");
 
     const auto unameRes = execute_shell_command(nullptr, "uname");
-    check(unameRes.ok && unameRes.output.as_ref().find("cmdeck") != keel::kInvalidIndex, "shell.uname");
+    check(unameRes.ok && unameRes.output.as_ref().find("*.drv") != keel::kInvalidIndex, "shell.uname");
 
     const auto nkRes = execute_shell_command(nullptr, "run /data/scripts/welcome.nk");
     check(nkRes.ok && nkRes.output.as_ref().find("NumKit") != keel::kInvalidIndex, "shell.nk_recognized");

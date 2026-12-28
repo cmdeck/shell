@@ -6,7 +6,7 @@
 
 #if defined(KEEL_FREESTANDING)
 #include "cmdeck/kernel/device_manager.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/process.h"
 #include "cmdeck/kernel/vfs.h"
 #include "keel/fs.h"
@@ -61,8 +61,8 @@ ShellExecResult execute_shell_command(DeviceManager* dm, StringRef cmdline) {
             "  cat <path>        Print text file contents\n"
             "  lspci             List PCIe devices\n"
             "  lsusb             List USB devices\n"
-            "  lsmod             List loaded signed .kmod modules\n"
-            "  insmod <mod>      Load signed .kmod module\n"
+            "  lsdrv             List loaded signed .drv drivers\n"
+            "  loaddrv <drv>     Load signed .drv driver\n"
             "  ip [cidr|dhcp]    Show or configure IPv4 address\n"
             "  run <app|script>  Run Ring-3 .app or inspect .nk script\n"
             "  reboot            Reboot machine\n"
@@ -84,7 +84,7 @@ ShellExecResult execute_shell_command(DeviceManager* dm, StringRef cmdline) {
 #else
         res.output.append("host");
 #endif
-        res.output.append(" (*.kmod / *.app / *.nk)\n");
+        res.output.append(" (*.drv / *.app / *.nk)\n");
         return res;
     }
 
@@ -194,41 +194,41 @@ ShellExecResult execute_shell_command(DeviceManager* dm, StringRef cmdline) {
         return res;
     }
 
-    if (cmd == "lsmod") {
-        StaticArray<KmodModuleInfo, 16> mods{};
-        const usize n = kmod_list_modules(mods.as_mut_ref());
-        res.output.append(format_buf(buf, "Loaded modules: {}\n", n));
+    if (cmd == "lsdrv") {
+        StaticArray<DrvModuleInfo, 16> drvs{};
+        const usize n = drv_list_loaded(drvs.as_mut_ref());
+        res.output.append(format_buf(buf, "Loaded drivers: {}\n", n));
         for (usize i = 0u; i < n; ++i) {
-            const auto& m = mods[i];
+            const auto& m = drvs[i];
             res.output.append(format_buf(buf, "  {} path={} pages={} refs={}\n",
                                          m.name.as_ref(), m.path.as_ref(), m.mapped_pages, m.ref_count));
         }
         return res;
     }
 
-    if (cmd == "insmod") {
+    if (cmd == "loaddrv") {
         const StringRef target = pop_token(rest);
         if (target.empty()) {
             res.ok = false;
-            res.output.assign("usage: insmod <path.kmod>\n");
+            res.output.assign("usage: loaddrv <path.drv>\n");
             return res;
         }
         String resolved{};
         if (target.starts_with("/")) {
             resolved.assign(target);
         } else {
-            resolved.assign("/data/modules/");
+            resolved.assign("/data/drivers/");
             resolved.append(target);
-            if (!is_kmod_path(target)) resolved.append(kExtKernelModule);
+            if (!is_drv_path(target)) resolved.append(kExtDriver);
         }
-        auto lr = kmod_load_file(resolved.as_ref(), kKmodFlagGlobal);
+        auto lr = drv_load_file(resolved.as_ref(), kDrvFlagGlobal);
         if (lr.is_err()) {
             res.ok = false;
-            res.output.append(format_buf(buf, "insmod {} failed: code={} os={}\n",
+            res.output.append(format_buf(buf, "loaddrv {} failed: code={} os={}\n",
                                          resolved.as_ref(), as<i32>(lr.error().code), lr.error().os_error));
             return res;
         }
-        res.output.append(format_buf(buf, "insmod {} OK\n", resolved.as_ref()));
+        res.output.append(format_buf(buf, "loaddrv {} OK\n", resolved.as_ref()));
         return res;
     }
 

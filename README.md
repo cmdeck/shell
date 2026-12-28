@@ -11,9 +11,9 @@ Graphical and console shell for the **cmdeck** minimal bare-metal OS, combining 
 ## Highlights
 
 - **Dual-TTY Experience (`TTY1` ↔ `TTY2`)**: Seamless switching via `Ctrl+Alt+F1`/`F2` with cursor suppression, input isolation, live `console_log` streaming, line editing, command history (`Up`/`Down`), `Ctrl+L`, `Ctrl+C`, and forced full redraw on return to the GUI deck.
-- **Command Engine (`*.kmod` / `*.app` / `*.nk`)**: Built-in commands for `help`, `uname`, `mounts`, `ls`, `cat`, `lspci`, `lsusb`, `lsmod`, `insmod`, `ip`, `run`, `reboot`, and `poweroff` with NumKit (`*.nk`) script recognition.
+- **Command Engine (`*.drv` / `*.app` / `*.nk`)**: Built-in commands for `help`, `uname`, `mounts`, `ls`, `cat`, `lspci`, `lsusb`, `lsdrv`, `loaddrv`, `ip`, `run`, `reboot`, and `poweroff` with NumKit (`*.nk`) script recognition.
 - **Write-Combining Presenter (`BareWcPresenter`)**: Dirty-rect framebuffer presenter with optional Highway SIMD row conversion and non-destructive software/hardware cursor support.
-- **Remote JSON-RPC & Atomic OTA (`:7777`)**: Multi-client TCP JSON-RPC 2.0 + UDP discovery (`CMDECK_DISCOVER_V1` / `GUIKIT_DISCOVER_V1`), `hw.*` (including `hw.all`), `fs.*`, `kmod.*`, `shell.exec`, UI automation forwarding, and multi-arch atomic EFI deployment (`DeployEfiAtomic`: `.NEW` → `sync_storage()` → read-back `CRC32` → `.BAK` rotation → atomic `rename` with rollback).
+- **Remote JSON-RPC & Atomic OTA (`:7777`)**: Multi-client TCP JSON-RPC 2.0 + UDP discovery (`CMDECK_DISCOVER_V1` / `GUIKIT_DISCOVER_V1`), `hw.*` (including `hw.all`), `fs.*`, `drv.*`, `shell.exec`, UI automation forwarding, and multi-arch atomic EFI deployment (`DeployEfiAtomic`: `.NEW` → `sync_storage()` → read-back `CRC32` → `.BAK` rotation → atomic `rename` with rollback).
 
 ## License
 

@@ -1,6 +1,6 @@
 #include "cmdeck/shell/remote_server.hpp"
 #include "cmdeck/shell/command_engine.hpp"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 
 #include "guikit/app/automation.hpp"
 #include "guikit/app/main_window.hpp"
@@ -670,8 +670,8 @@ void CmdeckRemoteServer::DispatchRequest(keel::StringRef line, keel::String& out
         HandleOta(idRaw.as_ref(), method, params, outLine);
         return;
     }
-    if (method.starts_with("kmod.")) {
-        HandleKmod(idRaw.as_ref(), method, params, outLine);
+    if (method.starts_with("drv.")) {
+        HandleDrv(idRaw.as_ref(), method, params, outLine);
         return;
     }
     if (method == "shell.exec") {
@@ -1197,29 +1197,29 @@ void CmdeckRemoteServer::HandleOta(
     DeployEfiAtomic(m_session, p, idRaw, m_pendingPowerAction, out);
 }
 
-void CmdeckRemoteServer::HandleKmod(
+void CmdeckRemoteServer::HandleDrv(
     keel::StringRef idRaw,
     keel::StringRef method,
     const void* paramsPtr,
     keel::String& out
 ) {
     const auto* p = static_cast<const keel::json::Value*>(paramsPtr);
-    if (method == "kmod.list") {
-        keel::StaticArray<cmdeck::KmodModuleInfo, 16> mods{};
-        const keel::usize n = cmdeck::kmod_list_modules(mods.as_mut_ref());
+    if (method == "drv.list") {
+        keel::StaticArray<cmdeck::DrvModuleInfo, 16> drvs{};
+        const keel::usize n = cmdeck::drv_list_loaded(drvs.as_mut_ref());
         keel::String res;
         keel::json::Writer w(res);
         w.begin_object();
-        w.key("modules");
+        w.key("drivers");
         w.begin_array();
         for (keel::usize i = 0u; i < n; ++i) {
             w.begin_object();
-            w.field("name", mods[i].name.as_ref());
-            w.field("path", mods[i].path.as_ref());
-            w.field("driverClass", keel::as<keel::u32>(mods[i].driver_class));
-            w.field("loadBaseVa", mods[i].load_base_va);
-            w.field("pages", mods[i].mapped_pages);
-            w.field("refs", mods[i].ref_count);
+            w.field("name", drvs[i].name.as_ref());
+            w.field("path", drvs[i].path.as_ref());
+            w.field("driverClass", keel::as<keel::u32>(drvs[i].driver_class));
+            w.field("loadBaseVa", drvs[i].load_base_va);
+            w.field("pages", drvs[i].mapped_pages);
+            w.field("refs", drvs[i].ref_count);
             w.end_object();
         }
         w.end_array();
@@ -1228,8 +1228,8 @@ void CmdeckRemoteServer::HandleKmod(
         RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
         return;
     }
-    if (method == "kmod.load") {
-        keel::StringRef logicalPath = "remote.kmod";
+    if (method == "drv.load") {
+        keel::StringRef logicalPath = "remote.drv";
         if (p) {
             if (const auto* pv = p->find("path"); pv && pv->is_string()) {
                 logicalPath = pv->str_or();
@@ -1243,13 +1243,13 @@ void CmdeckRemoteServer::HandleKmod(
                     RemoteRpcSession::FormatErrorLine(idRaw, -32602, "Invalid dataBase64", out);
                     return;
                 }
-                lr = cmdeck::kmod_load_from_bytes(blob.as_ref(), logicalPath, cmdeck::kKmodFlagGlobal);
+                lr = cmdeck::drv_load_from_bytes(blob.as_ref(), logicalPath, cmdeck::kDrvFlagGlobal);
             } else if (const auto* pv = p->find("path"); pv && pv->is_string()) {
-                lr = cmdeck::kmod_load_file(logicalPath, cmdeck::kKmodFlagGlobal);
+                lr = cmdeck::drv_load_file(logicalPath, cmdeck::kDrvFlagGlobal);
             }
         }
         if (lr.is_err()) {
-            RemoteRpcSession::FormatErrorLine(idRaw, -32050, "kmod load failed", out);
+            RemoteRpcSession::FormatErrorLine(idRaw, -32050, "driver load failed", out);
             return;
         }
         keel::String res;
@@ -1257,13 +1257,13 @@ void CmdeckRemoteServer::HandleKmod(
         w.begin_object();
         w.field("ok", true);
         w.field("path", logicalPath);
-        w.field("loadedCount", cmdeck::kmod_loaded_count());
+        w.field("loadedCount", cmdeck::drv_loaded_count());
         w.end_object();
         w.finish();
         RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
         return;
     }
-    RemoteRpcSession::FormatErrorLine(idRaw, -32601, "Unknown kmod.* method", out);
+    RemoteRpcSession::FormatErrorLine(idRaw, -32601, "Unknown drv.* method", out);
 }
 
 void CmdeckRemoteServer::HandleShell(

@@ -2,7 +2,7 @@
 _deps/
 *.img
 *.efi
-*.kmod
+*.drv
 *.app
 .vs/
 CMakeUserPresets.json

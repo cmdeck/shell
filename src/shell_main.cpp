@@ -10,7 +10,7 @@
 #include "cmdeck/kernel/fb_console.h"
 #include "cmdeck/kernel/fb_console_font.h"
 #include "cmdeck/kernel/framebuffer.h"
-#include "cmdeck/kernel/kmod.h"
+#include "cmdeck/kernel/driver_loader.h"
 #include "cmdeck/kernel/laptop_power.h"
 #include "cmdeck/kernel/page_alloc.h"
 #include "cmdeck/kernel/process.h"
@@ -322,7 +322,7 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
         Tag(ui, dm.is_data_mounted() ? "/data: RW" : "/data: OFF",
             TagOptions{.variant = dm.is_data_mounted() ? UiVariant::Success : UiVariant::Warning});
         Spacer(ui);
-        Text(ui, "Ctrl+Alt+F1: TTY1  |  *.kmod / *.app / *.nk");
+        Text(ui, "Ctrl+Alt+F1: TTY1  |  *.drv / *.app / *.nk");
     }
 
     Separator(ui);
@@ -344,12 +344,12 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
         }
     }
 
-    // Loaded kernel modules & USB summary
+    // Loaded drivers & USB summary
     {
         auto sum = Row(ui, RowOptions{.gap = 16.0f, .height = AxisSize::Fit()});
-        keel::StaticArray<cmdeck::KmodModuleInfo, 16> mods{};
-        const keel::usize nm = cmdeck::kmod_list_modules(mods.as_mut_ref());
-        Text(ui, keel::format_buf(buf, "Signed .kmod loaded: {}", nm));
+        keel::StaticArray<cmdeck::DrvModuleInfo, 16> drvs{};
+        const keel::usize nm = cmdeck::drv_list_loaded(drvs.as_mut_ref());
+        Text(ui, keel::format_buf(buf, "Signed .drv loaded: {}", nm));
 
         keel::StaticArray<cmdeck::UsbDeviceTelemetry, 32> usb{};
         keel::u64 irqs = 0u;
@@ -368,7 +368,7 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
         if (Button(ui, ButtonOptions{.text = "mounts"}).clicked) st.runCmd("mounts");
         if (Button(ui, ButtonOptions{.text = "lsusb"}).clicked) st.runCmd("lsusb");
         if (Button(ui, ButtonOptions{.text = "lspci"}).clicked) st.runCmd("lspci");
-        if (Button(ui, ButtonOptions{.text = "lsmod"}).clicked) st.runCmd("lsmod");
+        if (Button(ui, ButtonOptions{.text = "lsdrv"}).clicked) st.runCmd("lsdrv");
         if (Button(ui, ButtonOptions{.text = "ls /data/apps"}).clicked) st.runCmd("ls /data/apps");
         if (Button(ui, ButtonOptions{.text = "run hello"}).clicked) st.runCmd("run hello");
         if (Button(ui, ButtonOptions{.text = "ip"}).clicked) st.runCmd("ip");
@@ -378,7 +378,7 @@ void render_deck_ui(guikit::Context& ui, DeckUiState& st) {
     {
         auto cmdRow = Row(ui, RowOptions{.gap = 8.0f, .height = AxisSize::Fit()});
         const auto inp = InputField(ui, st.cmdInput,
-                                    InputFieldOptions{.placeholder = "Enter shell command (help, run hello, insmod ...)"});
+                                    InputFieldOptions{.placeholder = "Enter shell command (help, run hello, loaddrv ...)"});
         if (Button(ui, ButtonOptions{.text = "Exec", .variant = UiVariant::Primary}).clicked || inp.submitted) {
             keel::String copy = keel::String::from(st.cmdInput.as_ref());
             st.cmdInput.clear();
@@ -408,9 +408,9 @@ keel::i32 run_selftest(cmdeck::DeviceManager& dm) noexcept {
         keel::println("[CMDECK-SELFTEST] FAIL: /boot ESP not mounted");
         return 2;
     }
-    if (cmdeck::kmod_loaded_count() < 1u || dm.query_service("diag.kmod.version") == nullptr) {
-        keel::println("[CMDECK-SELFTEST] FAIL: diag.kmod not loaded/initialized (count={})",
-                      cmdeck::kmod_loaded_count());
+    if (cmdeck::drv_loaded_count() < 1u || dm.query_service("diag.drv.version") == nullptr) {
+        keel::println("[CMDECK-SELFTEST] FAIL: diag.drv not loaded/initialized (count={})",
+                      cmdeck::drv_loaded_count());
         return 3;
     }
     keel::StringRef argv_buf[1] = {"/data/apps/hello.app"};
@@ -461,7 +461,7 @@ void run_cmdeck_os(ShellMainCtx& ctx) noexcept {
     cfg.init_3d_gles3 = true;
     cfg.init_input = true;
     cfg.mount_data_vfs = true;
-    cfg.autoload_kmods = true;
+    cfg.autoload_drivers = true;
     cfg.format_blank_data_disk = (cmdline.find("format_blank_data=1") != keel::kInvalidIndex);
     cfg.init_network = false;
 

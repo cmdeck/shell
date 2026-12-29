@@ -118,10 +118,9 @@ void register_cmdeck_platform() noexcept {
 
 class BareDeckBackend final : public cmdeck::shell::IDeckSystemBackend {
 public:
-    static constexpr keel::usize kMaxTrackedProcs = 32u;
+    static constexpr keel::usize kMaxRetainedExitedProcs = 256u;
 
     struct TrackedProc {
-        bool used = false;
         bool exited = false;
         bool killRequested = false;
         keel::i32 exitCode = -1;
@@ -133,17 +132,57 @@ public:
         keel::String stdoutBuf{};
         keel::String stderrBuf{};
         void* handle = nullptr;
+
+        TrackedProc() noexcept = default;
+        ~TrackedProc() noexcept {
+            if (handle != nullptr) {
+                cmdeck::process_close_handle(handle);
+                handle = nullptr;
+            }
+        }
+
+        TrackedProc(const TrackedProc&) = delete;
+        TrackedProc& operator=(const TrackedProc&) = delete;
+
+        TrackedProc(TrackedProc&& other) noexcept
+            : exited(other.exited),
+              killRequested(other.killRequested),
+              exitCode(other.exitCode),
+              pid(other.pid),
+              startMs(other.startMs),
+              endMs(other.endMs),
+              name(other.name),
+              cwd(other.cwd),
+              stdoutBuf(keel::move(other.stdoutBuf)),
+              stderrBuf(keel::move(other.stderrBuf)),
+              handle(other.handle) {
+            other.handle = nullptr;
+        }
+
+        TrackedProc& operator=(TrackedProc&& other) noexcept {
+            if (this != &other) {
+                if (handle != nullptr) {
+                    cmdeck::process_close_handle(handle);
+                }
+                exited = other.exited;
+                killRequested = other.killRequested;
+                exitCode = other.exitCode;
+                pid = other.pid;
+                startMs = other.startMs;
+                endMs = other.endMs;
+                name = other.name;
+                cwd = other.cwd;
+                stdoutBuf = keel::move(other.stdoutBuf);
+                stderrBuf = keel::move(other.stderrBuf);
+                handle = other.handle;
+                other.handle = nullptr;
+            }
+            return *this;
+        }
     };
 
     explicit BareDeckBackend(cmdeck::DeviceManager& dm) noexcept : m_dm(dm) {}
-    ~BareDeckBackend() noexcept override {
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
-            if (m_procs[i].handle) {
-                cmdeck::process_close_handle(m_procs[i].handle);
-                m_procs[i].handle = nullptr;
-            }
-        }
-    }
+    ~BareDeckBackend() noexcept override = default;
 
     cmdeck::Error listDir(keel::StringRef vfsPath, keel::Array<cmdeck::shell::DeckDirEntry>& out) override {
         out.clear();
@@ -151,6 +190,7 @@ public:
             cmdeck::shell::DeckDirEntry e{};
             e.name.assign(item.name);
             e.size = item.size;
+            e.mtime_ns = item.mtime_ns;
             e.is_dir = item.is_dir;
             out.push_back(e);
             return true;
@@ -162,6 +202,24 @@ public:
         auto fr = keel::fs_read_file(vfsPath);
         if (fr.is_err()) return fr.error();
         out = cmdeck::shell::FormatPreviewTextOrHex(fr.value().as_ref(), maxBytes, 512u);
+        return cmdeck::Error::ok();
+    }
+
+    cmdeck::Error readEditableText(keel::StringRef vfsPath,
+                                   keel::usize maxBytes,
+                                   keel::String& out,
+                                   bool& outIsBinary) override {
+        out.clear();
+        outIsBinary = false;
+        auto fr = keel::fs_read_file(vfsPath);
+        if (fr.is_err()) return fr.error();
+        const keel::ByteRef bytes = fr.value().as_ref();
+        if (bytes.size() > maxBytes) return cmdeck::Error{keel::ErrorCode::InvalidArgument, 0};
+        if (cmdeck::shell::IsLikelyBinaryData(bytes)) {
+            outIsBinary = true;
+            return cmdeck::Error::ok();
+        }
+        out = keel::String::from(keel::StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         return cmdeck::Error::ok();
     }
 
@@ -218,11 +276,9 @@ public:
         }
         void* ph = sp.value();
         const keel::u64 pid = cmdeck::process_handle_pid(ph);
-        const keel::usize slot = findOrRecycleSlot();
-        auto& tp = m_procs[slot];
-        if (tp.handle) cmdeck::process_close_handle(tp.handle);
-        tp = TrackedProc{};
-        tp.used = true;
+        pruneExcessExitedProcs();
+
+        TrackedProc tp{};
         tp.pid = pid;
         tp.startMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
         tp.name.assign(keel::path_basename(vfsPath));
@@ -231,6 +287,7 @@ public:
 
         char b[128]{};
         outMsg.assign(keel::format_buf(b, "Started {} (PID {})", tp.name.as_ref(), pid));
+        m_procs.push_back(keel::move(tp));
         return true;
     }
 
@@ -267,8 +324,8 @@ public:
         return keel::fs_exists("/data/apps/nk.app");
     }
 
-    keel::usize listRunningUiApps(keel::MutArrayRef<cmdeck::shell::DeckRunningUiAppInfo>) const override {
-        return 0u;
+    void listRunningUiApps(keel::Array<cmdeck::shell::DeckRunningUiAppInfo>& out) const override {
+        out.clear();
     }
     void renderRunningUiApp(keel::u64, guikit::Context&) override {}
     void closeRunningUiApp(keel::u64) override {}
@@ -389,10 +446,12 @@ public:
         }
 
         out.processes.clear();
+        keel::Array<cmdeck::UserProcessInfo> kprocs;
+        cmdeck::process_list_all(kprocs);
         const keel::u64 nowMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+        out.processes.reserve(m_procs.size() + kprocs.size());
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
             const auto& tp = m_procs[i];
-            if (!tp.used) continue;
             cmdeck::shell::DeckProcInfo pi{};
             pi.pid = tp.pid;
             pi.name = tp.name;
@@ -403,13 +462,50 @@ public:
             pi.elapsed_ms = (tp.exited ? tp.endMs : nowMs) - tp.startMs;
             pi.stdout_bytes = tp.stdoutBuf.size();
             pi.stderr_bytes = tp.stderrBuf.size();
+            for (keel::usize k = 0u; k < kprocs.size(); ++k) {
+                if (kprocs[k].pid == tp.pid) {
+                    pi.mapped_pages = kprocs[k].mapped_pages;
+                    if (!tp.exited) {
+                        pi.stdout_bytes = kprocs[k].stdout_bytes;
+                        pi.stderr_bytes = kprocs[k].stderr_bytes;
+                    }
+                    break;
+                }
+            }
+            out.processes.push_back(pi);
+        }
+        // Include any active Ring-3 processes spawned outside BareDeckBackend (e.g. via remote RPC).
+        for (keel::usize k = 0u; k < kprocs.size(); ++k) {
+            bool alreadyTracked = false;
+            for (keel::usize i = 0u; i < m_procs.size(); ++i) {
+                if (m_procs[i].pid == kprocs[k].pid) {
+                    alreadyTracked = true;
+                    break;
+                }
+            }
+            if (alreadyTracked) continue;
+            const auto& kp = kprocs[k];
+            cmdeck::shell::DeckProcInfo pi{};
+            pi.pid = kp.pid;
+            pi.name.assign(keel::path_basename(kp.name.as_ref()));
+            pi.cwd = kp.cwd;
+            pi.exited = kp.exited;
+            pi.kill_requested = kp.kill_requested;
+            pi.exit_code = kp.exit_code;
+            const keel::u64 startMs = kp.start_ns / 1000000ULL;
+            const keel::u64 endMs = kp.exited ? (kp.end_ns / 1000000ULL) : nowMs;
+            pi.elapsed_ms = (endMs >= startMs) ? (endMs - startMs) : 0u;
+            pi.mapped_pages = kp.mapped_pages;
+            pi.stdout_bytes = kp.stdout_bytes;
+            pi.stderr_bytes = kp.stderr_bytes;
             out.processes.push_back(pi);
         }
 
         out.threads.clear();
-        keel::StaticArray<cmdeck::SchedThreadInfo, 48> ths{};
-        const keel::usize nt = cmdeck::sched_list_threads(ths.as_mut_ref());
-        for (keel::usize i = 0u; i < nt; ++i) {
+        keel::Array<cmdeck::SchedThreadInfo> ths;
+        cmdeck::sched_list_threads(ths);
+        out.threads.reserve(ths.size());
+        for (keel::usize i = 0u; i < ths.size(); ++i) {
             cmdeck::shell::DeckThreadInfo ti{};
             ti.tid = ths[i].tid;
             ti.name = ths[i].name;
@@ -434,8 +530,8 @@ public:
     }
 
     bool killProcess(keel::u64 pid, keel::String& outMsg) override {
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
-            if (m_procs[i].used && m_procs[i].pid == pid && !m_procs[i].exited) {
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
+            if (m_procs[i].pid == pid && !m_procs[i].exited) {
                 m_procs[i].killRequested = true;
                 break;
             }
@@ -451,23 +547,24 @@ public:
     }
 
     void clearFinishedProcesses() override {
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
-            if (m_procs[i].used && m_procs[i].exited) {
-                if (m_procs[i].handle) {
-                    cmdeck::process_close_handle(m_procs[i].handle);
-                    m_procs[i].handle = nullptr;
+        keel::usize writeIdx = 0u;
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
+            if (!m_procs[i].exited) {
+                if (writeIdx != i) {
+                    m_procs[writeIdx] = keel::move(m_procs[i]);
                 }
-                m_procs[i] = TrackedProc{};
+                ++writeIdx;
             }
         }
+        m_procs.resize(writeIdx);
     }
 
     void readProcessOutput(keel::u64 pid, keel::String& outStdout, keel::String& outStderr) override {
         outStdout.clear();
         outStderr.clear();
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
             auto& tp = m_procs[i];
-            if (!tp.used || tp.pid != pid) continue;
+            if (tp.pid != pid) continue;
             if (tp.handle) {
                 if (auto out_r = cmdeck::process_collect_output(tp.handle); out_r.is_ok()) {
                     tp.stdoutBuf = keel::move(out_r.value().stdout_text);
@@ -561,21 +658,32 @@ public:
     cmdeck::shell::DeckPowerAction pendingPower() const noexcept { return m_power; }
 
 private:
-    keel::usize findOrRecycleSlot() noexcept {
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
-            if (!m_procs[i].used) return i;
+    void pruneExcessExitedProcs() noexcept {
+        keel::usize exitedCount = 0u;
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
+            if (m_procs[i].exited) ++exitedCount;
         }
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
-            if (m_procs[i].exited) return i;
+        if (exitedCount < kMaxRetainedExitedProcs) return;
+        keel::usize toDrop = (exitedCount - kMaxRetainedExitedProcs) + 1u;
+        keel::usize writeIdx = 0u;
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
+            if (m_procs[i].exited && toDrop > 0u) {
+                --toDrop;
+                continue;
+            }
+            if (writeIdx != i) {
+                m_procs[writeIdx] = keel::move(m_procs[i]);
+            }
+            ++writeIdx;
         }
-        return 0u;
+        m_procs.resize(writeIdx);
     }
 
     void pollTrackedProcs() noexcept {
         const keel::u64 nowMs = keel::as<keel::u64>(keel::monotonic_ns() / 1000000ULL);
-        for (keel::usize i = 0u; i < kMaxTrackedProcs; ++i) {
+        for (keel::usize i = 0u; i < m_procs.size(); ++i) {
             auto& tp = m_procs[i];
-            if (!tp.used || tp.exited || !tp.handle) continue;
+            if (tp.exited || !tp.handle) continue;
             auto tw = cmdeck::process_try_wait(tp.handle);
             if (tw.is_ok() && tw.value().has_value()) {
                 tp.exited = true;
@@ -590,7 +698,7 @@ private:
     }
 
     cmdeck::DeviceManager& m_dm;
-    keel::StaticArray<TrackedProc, kMaxTrackedProcs> m_procs{};
+    keel::Array<TrackedProc> m_procs{};
     cmdeck::shell::DeckPowerAction m_power = cmdeck::shell::DeckPowerAction::None;
 };
 

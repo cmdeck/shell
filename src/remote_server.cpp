@@ -1316,14 +1316,14 @@ void CmdeckRemoteServer::HandleProc(
 ) {
     const auto* p = static_cast<const keel::json::Value*>(paramsPtr);
     if (method == "proc.list") {
-        keel::StaticArray<cmdeck::UserProcessInfo, 64> list{};
-        const keel::usize n = cmdeck::process_list_all(list.as_mut_ref());
+        keel::Array<cmdeck::UserProcessInfo> list;
+        cmdeck::process_list_all(list);
         keel::String res;
         keel::json::Writer w(res);
         w.begin_object();
         w.key("processes");
         w.begin_array();
-        for (keel::usize i = 0u; i < n; ++i) {
+        for (keel::usize i = 0u; i < list.size(); ++i) {
             const auto& pr = list[i];
             w.begin_object();
             w.field("pid", pr.pid);

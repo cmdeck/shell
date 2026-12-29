@@ -2,6 +2,7 @@
 
 #include "cmdeck/abi/prelude.h"
 #include "guikit/context.hpp"
+#include "guikit/fields/text_area.hpp"
 #include "guikit/views/console.hpp"
 #include "guikit/views/table.hpp"
 #include "keel/array.h"
@@ -20,11 +21,24 @@ namespace cmdeck::shell {
 enum class DeckSection : u8 {
     Shortcuts = 0u,
     Commander = 1u,
-    Console = 2u,
+    Terminal = 2u,
     Processes = 3u,
-    SystemInfo = 4u,
+    Hardware = 4u,
     Settings = 5u,
     RunningApp = 6u,
+};
+
+enum class CommanderMode : u8 {
+    Panels = 0u,
+    Viewer = 1u,
+    Editor = 2u,
+};
+
+enum class CommanderSortKey : u8 {
+    Name = 0u,
+    DateModified = 1u,
+    Type = 2u,
+    Size = 3u,
 };
 
 enum class DeckShortcutKind : u8 {
@@ -53,6 +67,7 @@ struct DeckShortcut {
 struct DeckDirEntry {
     FixedString<128> name{};
     u64 size = 0u;
+    i64 mtime_ns = 0;
     bool is_dir = false;
 };
 
@@ -184,6 +199,7 @@ public:
     // --- VFS / Storage ---
     [[nodiscard]] virtual Error listDir(StringRef vfsPath, Array<DeckDirEntry>& out) = 0;
     [[nodiscard]] virtual Error readTextPreview(StringRef vfsPath, usize maxBytes, String& out) = 0;
+    [[nodiscard]] virtual Error readEditableText(StringRef vfsPath, usize maxBytes, String& out, bool& outIsBinary) = 0;
     [[nodiscard]] virtual Error readTextConfig(StringRef vfsPath, String& out) = 0;
     [[nodiscard]] virtual Error writeTextConfig(StringRef vfsPath, StringRef content) = 0;
     [[nodiscard]] virtual Error makeDir(StringRef vfsPath) = 0;
@@ -204,7 +220,7 @@ public:
     [[nodiscard]] virtual bool isNkRuntimeAvailable() const noexcept = 0;
 
     // --- Running UI App Slots ---
-    [[nodiscard]] virtual usize listRunningUiApps(MutArrayRef<DeckRunningUiAppInfo> out) const = 0;
+    virtual void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const = 0;
     virtual void renderRunningUiApp(u64 appId, guikit::Context& ui) = 0;
     virtual void closeRunningUiApp(u64 appId) = 0;
 
@@ -229,14 +245,13 @@ public:
 void BuildDefaultShortcuts(Array<DeckShortcut>& out);
 void ParseShortcutsConfig(StringRef text, Array<DeckShortcut>& out);
 [[nodiscard]] String SerializeShortcutsConfig(ArrayRef<DeckShortcut> items);
+[[nodiscard]] bool IsLikelyBinaryData(ByteRef bytes) noexcept;
 [[nodiscard]] String FormatPreviewTextOrHex(ByteRef bytes, usize maxTextBytes = 16384u, usize maxHexBytes = 512u);
 [[nodiscard]] StringRef ClassifyPcieClass(u8 classCode, u8 subclass) noexcept;
 [[nodiscard]] FixedString<8> MakeAppMonogram(StringRef title) noexcept;
 
 class DeckWorkbench {
 public:
-    static constexpr usize kMaxRunningUiSlots = 12u;
-
     explicit DeckWorkbench(IDeckSystemBackend& backend);
 
     void Render(guikit::Context& ui, guikit::MainWindow* win);
@@ -247,13 +262,20 @@ public:
     [[nodiscard]] DeckSection Section() const noexcept { return m_section; }
     void SetActiveUiApp(u64 appId, bool fullscreen = false) noexcept;
     void SetPowerModalOpen(bool open) noexcept { m_powerModalOpen = open; }
-    void SetCommanderPanePath(usize paneIdx, StringRef path);
+    void SetCommanderPanePath(usize paneIdx, StringRef path, StringRef selectEntry = {});
     void SetCommanderQuickView(bool enabled);
+    [[nodiscard]] bool OpenCommanderViewer(StringRef vfsPath);
+    [[nodiscard]] bool OpenCommanderEditor(StringRef vfsPath, bool allowCreateNew = false);
+    void CloseCommanderSubView() noexcept;
+    [[nodiscard]] CommanderMode ActiveCommanderMode() const noexcept { return m_commanderMode; }
     void SetProcessesTab(i32 tabIdx) noexcept { m_processesTab = tabIdx; }
     void SetSelectedPid(u64 pid);
-    void SetSysInfoTab(i32 tabIdx);
-    void SubmitConsoleLine(StringRef line);
-    void AppendConsoleInfo(StringRef text);
+    void SetHardwareTab(i32 tabIdx);
+    void SetSysInfoTab(i32 tabIdx) { SetHardwareTab(tabIdx); }
+    void SubmitTerminalLine(StringRef line);
+    void SubmitConsoleLine(StringRef line) { SubmitTerminalLine(line); }
+    void AppendTerminalInfo(StringRef text);
+    void AppendConsoleInfo(StringRef text) { AppendTerminalInfo(text); }
     void LaunchShortcutAt(usize idx);
     [[nodiscard]] DeckPowerAction PendingPowerAction() const noexcept { return m_pendingPower; }
     void ClearPendingPowerAction() noexcept { m_pendingPower = DeckPowerAction::None; }
@@ -261,22 +283,57 @@ public:
 private:
     struct CommanderPane {
         FixedString<192> path{"/data"};
-        String pathInput{};
+        String pathInput{"/data"};
+        Array<FixedString<192>> history{};
+        Array<DeckDirEntry> rawEntries{};
         Array<DeckDirEntry> entries{};
         guikit::TableViewState tableState{};
+        bool showDateModified = false;
+        bool showType = true;
+        bool showSize = true;
+        bool showHiddenFiles = true;
+        CommanderSortKey sortKey = CommanderSortKey::Name;
+        bool sortAsc = true;
+        u32 tableResetRev = 0u;
         bool needsReload = true;
+        bool isEditingAddress = false;
         String errorMsg{};
+        usize dirCount = 0u;
+        usize fileCount = 0u;
+        u64 totalFileBytes = 0u;
     };
 
     void EnsureConfigsLoaded(guikit::MainWindow* win);
     void SaveShortcuts();
-    void SaveUiConfig(guikit::MainWindow* win);
-    void ReloadCommanderPane(usize paneIdx);
+    void SaveUiConfig(guikit::MainWindow* win = nullptr);
+    void RecordPaneHistory(usize paneIdx, StringRef path);
+    void RebuildCommanderPaneView(usize paneIdx, StringRef selectEntry = {});
+    void ReloadCommanderPane(usize paneIdx, StringRef selectEntry = {});
+    void NavigateCommanderUp(usize paneIdx);
+    void SwapCommanderPanes();
+    [[nodiscard]] bool HasParentRow(usize paneIdx) const noexcept;
+    [[nodiscard]] bool IsParentRowSelected(usize paneIdx) const noexcept;
+    [[nodiscard]] const DeckDirEntry* SelectedCommanderEntry(usize paneIdx) const noexcept;
     void UpdateQuickView();
-    void ActivateCommanderEntry(usize paneIdx, usize rowIdx);
+    void ActivateCommanderRow(usize paneIdx, usize tableRowIdx);
     void PinCommanderSelection();
+    void TriggerCommanderView();
+    void TriggerCommanderEdit();
+    void TriggerCommanderCopy();
+    void TriggerCommanderRenMov();
+    void TriggerCommanderMkdir();
+    void TriggerCommanderDelete();
+    void TriggerCommanderNewFile();
+    [[nodiscard]] bool SaveCommanderEditor();
+    void RequestCloseCommanderEditor();
+    [[nodiscard]] Error CopyVfsRecursive(StringRef srcPath, StringRef dstPath, usize depth = 0u);
+    [[nodiscard]] Error RemoveVfsRecursive(StringRef targetPath, bool isDir, usize depth = 0u);
+    [[nodiscard]] Error MoveOrRenameVfs(StringRef srcPath, StringRef dstPath, bool isDir);
+    [[nodiscard]] u64 FindRunningUiAppBySource(StringRef vfsPath) const noexcept;
+    [[nodiscard]] bool RunOrFocusNkScript(StringRef vfsPath, String& outMsg, u64& outAppId);
     void OpenShortcutEditor(i32 editIndex, const DeckShortcut& seed);
     void HandleGlobalShortcuts(guikit::Context& ui);
+    void HandleCommanderShortcuts(guikit::Context& ui);
     void SetStatus(StringRef msg, bool isError = false);
     void RefreshDmesg();
     void RefreshSelectedProcessOutput();
@@ -287,9 +344,13 @@ private:
 
     void RenderShortcuts(guikit::Context& ui);
     void RenderCommander(guikit::Context& ui);
-    void RenderConsole(guikit::Context& ui);
+    void RenderCommanderPanels(guikit::Context& ui);
+    void RenderCommanderViewer(guikit::Context& ui);
+    void RenderCommanderEditor(guikit::Context& ui);
+    void RenderCommanderModals(guikit::Context& ui);
+    void RenderTerminal(guikit::Context& ui);
     void RenderProcesses(guikit::Context& ui);
-    void RenderSystemInfo(guikit::Context& ui);
+    void RenderHardware(guikit::Context& ui);
     void RenderSettings(guikit::Context& ui, guikit::MainWindow* win);
     void RenderRunningAppView(guikit::Context& ui);
     void RenderPowerModal(guikit::Context& ui, guikit::MainWindow* win);
@@ -303,8 +364,7 @@ private:
     DeckSection m_section = DeckSection::Shortcuts;
     DeckSection m_lastOsSection = DeckSection::Shortcuts;
     u64 m_activeUiAppId = 0u;
-    StaticArray<DeckRunningUiAppInfo, kMaxRunningUiSlots> m_runningApps{};
-    usize m_runningAppCount = 0u;
+    Array<DeckRunningUiAppInfo> m_runningApps{};
 
     bool m_shortcutsLoaded = false;
     bool m_uiConfigLoaded = false;
@@ -324,18 +384,42 @@ private:
     StaticArray<CommanderPane, 2> m_panes{};
     usize m_activePane = 0u;
     f32 m_commanderSplit = 0.5f;
+    CommanderMode m_commanderMode = CommanderMode::Panels;
     bool m_quickView = false;
     FixedString<192> m_quickViewPath{};
     String m_quickViewText{};
 
+    FixedString<192> m_viewerPath{};
+    String m_viewerText{};
+    bool m_viewerIsBinary = false;
+    bool m_viewerWordWrap = false;
+    guikit::TextAreaController m_viewerCtrl{};
+
+    FixedString<192> m_editorPath{};
+    String m_editorText{};
+    bool m_editorDirty = false;
+    bool m_editorDiscardModalOpen = false;
+    guikit::TextAreaController m_editorCtrl{};
+
+    bool m_copyModalOpen = false;
+    String m_copySrcPath{};
+    String m_copySrcName{};
+    bool m_copyIsDir = false;
+    String m_copyDstInput{};
+
     bool m_mkdirModalOpen = false;
     String m_mkdirNameInput{};
+    bool m_newFileModalOpen = false;
+    String m_newFileNameInput{};
     bool m_renameModalOpen = false;
     String m_renameOldPath{};
+    String m_renameSrcName{};
+    bool m_renameIsDir = false;
     String m_renameNewInput{};
     bool m_deleteModalOpen = false;
     String m_deleteTargetPath{};
     String m_deleteTargetName{};
+    bool m_deleteIsDir = false;
 
     guikit::ConsoleBuffer m_consoleBuf{};
     String m_consolePendingInput{};
@@ -348,7 +432,7 @@ private:
     String m_selectedProcOut{};
     u64 m_lastProcOutPollMs = 0u;
 
-    i32 m_sysInfoTab = 0;
+    i32 m_hardwareTab = 0;
     guikit::TableViewState m_diskTableState{};
     guikit::TableViewState m_drvTableState{};
     guikit::TableViewState m_usbTableState{};

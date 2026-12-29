@@ -81,7 +81,7 @@ public:
                                      u64& outOpenedUiAppId);
 
     // Running UI app slots mounted via `.nk` `use("ui")`.
-    [[nodiscard]] usize listRunningApps(MutArrayRef<DeckRunningUiAppInfo> out) const;
+    void listRunningApps(Array<DeckRunningUiAppInfo>& out) const;
     void renderRunningApp(u64 appId, guikit::Context& ui);
     void closeRunningApp(u64 appId);
     void closeAllApps() noexcept;

@@ -362,20 +362,28 @@ bool NkSessionHost::runScriptFile(keel::StringRef vfsPath, keel::String& outMsg,
     return true;
 }
 
-keel::usize NkSessionHost::listRunningApps(keel::MutArrayRef<DeckRunningUiAppInfo> out) const {
+void NkSessionHost::listRunningApps(keel::Array<DeckRunningUiAppInfo>& out) const {
+    out.clear();
     keel::Array<numkit::nk_ui::EmbeddedUiAppInfo> tmp;
-    tmp.resize(out.size());
-    const keel::usize n = m_impl->uiApps.listRunningApps(tmp.as_mut_ref());
+    keel::usize cap = 16u;
+    keel::usize n = 0u;
+    for (;;) {
+        tmp.resize(cap);
+        n = m_impl->uiApps.listRunningApps(tmp.as_mut_ref());
+        if (n < cap) break;
+        cap *= 2u;
+    }
+    out.reserve(n);
     for (keel::usize i = 0u; i < n; ++i) {
-        DeckRunningUiAppInfo& dst = out[i];
+        DeckRunningUiAppInfo dst{};
         dst.app_id = tmp[i].appId;
         dst.pid = tmp[i].slotPid;
         dst.title = tmp[i].title;
         dst.monogram = MakeAppMonogram(tmp[i].title.as_ref());
         dst.source_path = tmp[i].sourcePath;
         dst.fullscreen = false;
+        out.push_back(dst);
     }
-    return n;
 }
 
 void NkSessionHost::renderRunningApp(keel::u64 appId, guikit::Context& ui) {

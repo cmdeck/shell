@@ -270,8 +270,9 @@ public:
             DeckDirEntry d{};
             d.name.assign(e.name);
             d.is_dir = e.is_dir;
-            if (!e.is_dir) {
-                if (auto st = keel::fs_stat(e.full_path); st.is_ok()) d.size = st.value().size;
+            if (auto st = keel::fs_stat(e.full_path); st.is_ok()) {
+                if (!e.is_dir) d.size = st.value().size;
+                d.mtime_ns = st.value().mtime_ns;
             }
             out.push_back(d);
             return true;
@@ -284,6 +285,23 @@ public:
         auto fr = keel::fs_read_file(host.as_ref());
         if (fr.is_err()) return fr.error();
         out = FormatPreviewTextOrHex(fr.value().as_ref(), maxBytes, 512u);
+        return Error::ok();
+    }
+
+    Error readEditableText(StringRef vfsPath, usize maxBytes, String& out, bool& outIsBinary) override {
+        out.clear();
+        outIsBinary = false;
+        String host;
+        if (!resolveSafe(vfsPath, host)) return Error{ErrorCode::InvalidArgument, 0};
+        auto fr = keel::fs_read_file(host.as_ref());
+        if (fr.is_err()) return fr.error();
+        const ByteRef bytes = fr.value().as_ref();
+        if (bytes.size() > maxBytes) return Error{ErrorCode::InvalidArgument, 0};
+        if (IsLikelyBinaryData(bytes)) {
+            outIsBinary = true;
+            return Error::ok();
+        }
+        out = String::from(StringRef(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         return Error::ok();
     }
 
@@ -376,8 +394,12 @@ public:
 
     bool isNkRuntimeAvailable() const noexcept override { return m_nk != nullptr; }
 
-    usize listRunningUiApps(MutArrayRef<DeckRunningUiAppInfo> out) const override {
-        return m_nk ? m_nk->listRunningApps(out) : 0u;
+    void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const override {
+        if (m_nk) {
+            m_nk->listRunningApps(out);
+        } else {
+            out.clear();
+        }
     }
 
     void renderRunningUiApp(u64 appId, guikit::Context& ui) override {
@@ -508,9 +530,9 @@ public:
         }
 
         // Also show running `.nk` UI apps inside the Processes list.
-        keel::StaticArray<DeckRunningUiAppInfo, 8> rApps{};
-        const usize nr = listRunningUiApps(rApps.as_mut_ref());
-        for (usize i = 0u; i < nr; ++i) {
+        Array<DeckRunningUiAppInfo> rApps{};
+        listRunningUiApps(rApps);
+        for (usize i = 0u; i < rApps.size(); ++i) {
             DeckProcInfo pi{};
             pi.pid = rApps[i].pid;
             pi.name.assign(rApps[i].title.as_ref());
@@ -531,9 +553,9 @@ public:
     }
 
     bool killProcess(u64 pid, String& outMsg) override {
-        keel::StaticArray<DeckRunningUiAppInfo, 8> rApps{};
-        const usize nr = listRunningUiApps(rApps.as_mut_ref());
-        for (usize i = 0u; i < nr; ++i) {
+        Array<DeckRunningUiAppInfo> rApps{};
+        listRunningUiApps(rApps);
+        for (usize i = 0u; i < rApps.size(); ++i) {
             if (rApps[i].pid == pid) {
                 closeRunningUiApp(rApps[i].app_id);
                 char mb[96]{};
@@ -749,12 +771,17 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     snap("01_shortcuts.png");
 
     wb.SetSection(DeckSection::Commander);
-    wb.SetCommanderPanePath(0u, "/data/scripts");
-    wb.SetCommanderQuickView(true);
+    wb.SetCommanderPanePath(0u, "/data/scripts", "spectrum.nk");
+    wb.SetCommanderPanePath(1u, "/boot/EFI/BOOT");
+    wb.SetCommanderQuickView(false);
     snap("02_commander.png");
 
-    wb.SetSection(DeckSection::Console);
-    snap("03_console_nk.png");
+    keel::discard(wb.OpenCommanderEditor("/data/scripts/spectrum.nk"));
+    snap("02b_commander_editor.png");
+    wb.CloseCommanderSubView();
+
+    wb.SetSection(DeckSection::Terminal);
+    snap("03_terminal_nk.png");
 
     if (specAppId != 0u) {
         wb.SetActiveUiApp(specAppId, false);
@@ -766,9 +793,9 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     wb.SetSelectedPid(100u);
     snap("05_processes.png");
 
-    wb.SetSection(DeckSection::SystemInfo);
-    wb.SetSysInfoTab(0);
-    snap("06_sysinfo.png");
+    wb.SetSection(DeckSection::Hardware);
+    wb.SetHardwareTab(0);
+    snap("06_hardware.png");
 
     wb.SetSection(DeckSection::Settings);
     snap("07_settings.png");

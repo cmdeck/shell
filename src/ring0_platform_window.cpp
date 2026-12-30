@@ -813,15 +813,15 @@ void Ring0PlatformWindow::RequestClose() noexcept {
 
 keel::StringRef Ring0PlatformWindow::GetPlatformName() const noexcept {
 #if defined(__aarch64__)
-    return "keel::bare (AArch64)";
+    return "cmdeck (AArch64)";
 #elif defined(__riscv)
-    return "keel::bare (RISC-V 64)";
+    return "cmdeck (RISC-V 64)";
 #elif defined(__loongarch__)
-    return "keel::bare (LoongArch64)";
+    return "cmdeck (LoongArch64)";
 #elif defined(__x86_64__)
-    return "keel::bare (x86_64 UEFI)";
+    return "cmdeck (x86_64 UEFI)";
 #else
-    return "keel::bare";
+    return "cmdeck";
 #endif
 }
 

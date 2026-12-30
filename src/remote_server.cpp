@@ -445,7 +445,7 @@ void CmdeckRemoteServer::ServerLoop() noexcept {
     auto tcpRes = net.tcp_listen(cmdeck::NetIpv4::any(), m_port, 8u);
     auto udpRes = net.udp_open(cmdeck::NetIpv4::any(), m_port);
     if (tcpRes.is_err()) {
-        keel::println("[KEEL-BARE] RemoteDebug TCP listen :{} failed", m_port);
+        keel::println("[CMDECK] RemoteDebug TCP listen :{} failed", m_port);
         if (udpRes.is_ok()) keel::discard(net.udp_close(udpRes.value()));
         if (wakeRead != cmdeck::kInvalidNetHandle) keel::discard(net.wake_pipe_close(wakeRead));
         if (wakeWrite != cmdeck::kInvalidNetHandle) keel::discard(net.wake_pipe_close(wakeWrite));
@@ -455,7 +455,7 @@ void CmdeckRemoteServer::ServerLoop() noexcept {
     }
     const keel::u64 listener = tcpRes.value();
     const keel::u64 udp = udpRes.is_ok() ? udpRes.value() : cmdeck::kInvalidNetHandle;
-    keel::println("[KEEL-BARE] RemoteDebug listening on {}:{}", m_session->ip_string(), m_port);
+    keel::println("[CMDECK] RemoteDebug listening on {}:{}", m_session->ip_string(), m_port);
 
     constexpr keel::usize kMaxClients = 4u;
     struct ClientSlot {

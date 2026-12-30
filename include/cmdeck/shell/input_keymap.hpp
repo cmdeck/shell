@@ -15,7 +15,7 @@ enum class KeyboardLayout : keel::u8 {
     RU = 1
 };
 
-/// Translates `keel::bare` USB HID / PS/2 keyboard and USB pointer events into `guikit::Context` input calls.
+/// Translates cmdeck USB HID / PS/2 keyboard and USB pointer events into `guikit::Context` input calls.
 /// Supports modifiers (`0xE0..0xE7`), `EN`/`RU` layout toggle (`Alt+Shift` or `Super+Space`),
 /// typematic key repeat, absolute `usb-tablet` (`0..32767`), and relative USB mouse movement.
 class BareInputTranslator {

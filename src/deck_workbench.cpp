@@ -2380,7 +2380,7 @@ void DeckWorkbench::RenderShortcuts(guikit::Context& ui) {
     using namespace guikit;
     {
         auto hdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-        Heading(ui, HeadingOptions{.label = "Quick Launch Shortcuts", .level = HeadingLevel::H2, .width = AxisSize::Fit()});
+        Heading(ui, HeadingOptions{.label = "Shortcuts", .level = HeadingLevel::H2, .width = AxisSize::Fit()});
         Tag(ui, "/data/etc/shortcuts.cfg", TagOptions{.variant = UiVariant::Default});
         Spacer(ui);
         if (Button(ui, ButtonOptions{.text = "Add Shortcut", .icon = Icon::Plus(), .variant = UiVariant::Primary}).clicked) {
@@ -4535,6 +4535,8 @@ void DeckWorkbench::RenderProcesses(guikit::Context& ui) {
         if (!m_snap.processes[i].exited) ++runningCount;
     }
 
+    Heading(ui, HeadingOptions{.label = "Processes", .level = HeadingLevel::H2});
+
     // Top telemetry cards
     {
         auto row = Row(ui, RowOptions{.gap = 10.0f, .height = AxisSize::Fit()});
@@ -4672,6 +4674,7 @@ void DeckWorkbench::RenderProcesses(guikit::Context& ui) {
 void DeckWorkbench::RenderHardware(guikit::Context& ui) {
     using namespace guikit;
     char buf[128]{};
+    Heading(ui, HeadingOptions{.label = "Hardware", .level = HeadingLevel::H2});
     // 4 summary cards
     {
         auto row = Row(ui, RowOptions{.gap = 10.0f, .height = AxisSize::Fit()});
@@ -4838,7 +4841,7 @@ void DeckWorkbench::RenderHardware(guikit::Context& ui) {
 void DeckWorkbench::RenderSettings(guikit::Context& ui, guikit::MainWindow* win) {
     using namespace guikit;
     char buf[192]{};
-    Heading(ui, HeadingOptions{.label = "System Settings", .level = HeadingLevel::H2});
+    Heading(ui, HeadingOptions{.label = "Settings", .level = HeadingLevel::H2});
 
     auto sc = ScrollArea(ui, ScrollAreaOptions{.gap = 12.0f, .width = SizeMode::Stretch, .height = SizeMode::Stretch});
     // 1. Network card
@@ -5037,7 +5040,7 @@ void DeckWorkbench::RenderStatusBar(guikit::Context& ui) {
         .text = (m_snap.boot_mounted && m_snap.data_mounted) ? "/boot /data" :
                 (m_snap.data_mounted ? "/data" : (m_snap.boot_mounted ? "/boot" : "NO DISK")),
         .dotColor = (m_snap.boot_mounted && m_snap.data_mounted) ? Color::Hex(0x22C55E) : Color::Hex(0xF59E0B),
-        .tooltip = "Storage & mount status (Hardware)"
+        .tooltip = "Hardware (Alt+5)"
     }).clicked) {
         SetHardwareTab(0);
         SetSection(DeckSection::Hardware);
@@ -5046,14 +5049,14 @@ void DeckWorkbench::RenderStatusBar(guikit::Context& ui) {
     if (sb.Action(StatusItemOptions{
         .text = m_snap.net_endpoint.as_ref(),
         .dotColor = m_snap.net_up ? Color::Hex(0x22C55E) : Color::Hex(0xEF4444),
-        .tooltip = "Open Network settings"
+        .tooltip = "Settings (F9 / Alt+9)"
     }).clicked) {
         SetSection(DeckSection::Settings);
     }
     sb.Separator();
     if (sb.Action(StatusItemOptions{
         .text = format_buf(buf, "Procs: {}", runningProcs),
-        .tooltip = "Open Processes manager"
+        .tooltip = "Processes (Alt+4)"
     }).clicked) {
         SetSection(DeckSection::Processes);
     }
@@ -5061,7 +5064,7 @@ void DeckWorkbench::RenderStatusBar(guikit::Context& ui) {
         sb.Separator();
         if (sb.Action(StatusItemOptions{
             .text = format_buf(buf, "CPU {} C", m_snap.cpu_temp_c),
-            .tooltip = "Hardware & thermal telemetry"
+            .tooltip = "Hardware (Alt+5)"
         }).clicked) {
             SetSection(DeckSection::Hardware);
         }
@@ -5112,20 +5115,20 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
         auto mid = Row(ui, RowOptions{.gap = 0.0f, .padding = Padding::All(0.0f), .width = SizeMode::Stretch, .height = SizeMode::Stretch});
         {
             auto bar = ActivityBar(ui, ActivityBarOptions{.side = SidebarSide::Left, .style = ActivityBarStyle::Indicator});
-            if (bar.Option(m_section, DeckSection::Shortcuts, ActivityBarItem{.icon = Icon::Flash(), .text = "Shortcuts", .tooltip = "Quick Launch Shortcuts (Alt+1)"}).changed) {
+            if (bar.Option(m_section, DeckSection::Shortcuts, ActivityBarItem{.icon = Icon::Flash(), .text = "Shortcuts", .tooltip = "Shortcuts (Alt+1)"}).changed) {
                 m_lastOsSection = DeckSection::Shortcuts;
             }
-            if (bar.Option(m_section, DeckSection::Commander, ActivityBarItem{.icon = Icon::Folder(), .text = "Commander", .tooltip = "Dual-Pane File Commander (Alt+2)"}).changed) {
+            if (bar.Option(m_section, DeckSection::Commander, ActivityBarItem{.icon = Icon::Folder(), .text = "Commander", .tooltip = "Commander (Alt+2)"}).changed) {
                 m_lastOsSection = DeckSection::Commander;
             }
-            if (bar.Option(m_section, DeckSection::Terminal, ActivityBarItem{.icon = Icon::RunSection(), .text = "Terminal", .tooltip = "NumKit & System Terminal (Alt+3)"}).changed) {
+            if (bar.Option(m_section, DeckSection::Terminal, ActivityBarItem{.icon = Icon::RunSection(), .text = "Terminal", .tooltip = "Terminal (Alt+3)"}).changed) {
                 m_lastOsSection = DeckSection::Terminal;
             }
-            if (bar.Option(m_section, DeckSection::Processes, ActivityBarItem{.icon = Icon::LineChart(), .text = "Processes", .tooltip = "Processes & Threads (Alt+4)", .badge = procBadge}).changed) {
+            if (bar.Option(m_section, DeckSection::Processes, ActivityBarItem{.icon = Icon::LineChart(), .text = "Processes", .tooltip = "Processes (Alt+4)", .badge = procBadge}).changed) {
                 m_lastOsSection = DeckSection::Processes;
                 m_forceSnapshot = true;
             }
-            if (bar.Option(m_section, DeckSection::Hardware, ActivityBarItem{.icon = Icon::Info(), .text = "Hardware", .tooltip = "Hardware & Bus Telemetry (Alt+5)"}).changed) {
+            if (bar.Option(m_section, DeckSection::Hardware, ActivityBarItem{.icon = Icon::Info(), .text = "Hardware", .tooltip = "Hardware (Alt+5)"}).changed) {
                 m_lastOsSection = DeckSection::Hardware;
                 m_forceSnapshot = true;
             }
@@ -5147,10 +5150,10 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
             }
 
             bar.Spacer();
-            if (bar.Option(m_section, DeckSection::Settings, ActivityBarItem{.icon = Icon::Settings(), .text = "Settings", .tooltip = "System Settings (F9 / Alt+9)"}).changed) {
+            if (bar.Option(m_section, DeckSection::Settings, ActivityBarItem{.icon = Icon::Settings(), .text = "Settings", .tooltip = "Settings (F9 / Alt+9)"}).changed) {
                 m_lastOsSection = DeckSection::Settings;
             }
-            if (bar.Action(ActivityBarItem{.icon = Icon::Stop(), .text = "Power", .tooltip = "Power & Reboot Menu (F10 / Alt+0)"}).clicked) {
+            if (bar.Action(ActivityBarItem{.icon = Icon::Stop(), .text = "Power", .tooltip = "Power (F10 / Alt+0)"}).clicked) {
                 m_powerModalOpen = true;
             }
         }

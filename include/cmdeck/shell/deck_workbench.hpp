@@ -359,7 +359,6 @@ public:
     void SetProcessesTab(i32 tabIdx) noexcept { m_processesTab = tabIdx; }
     void SetSelectedPid(u64 pid);
     void SetHardwareTab(i32 tabIdx);
-    void SetSysInfoTab(i32 tabIdx) { SetHardwareTab(tabIdx); }
     u64 CreateTerminalSession(StringRef initialCwd = "/data");
     void CloseTerminalSession(usize idx);
     void SetActiveTerminalSession(usize idx);
@@ -373,9 +372,7 @@ public:
     [[nodiscard]] ArrayRef<String> TerminalReplHistory() const noexcept { return m_replHistory.as_ref(); }
     [[nodiscard]] guikit::DockLayout& TerminalDockLayout() noexcept { return m_terminalDock; }
     void SubmitTerminalLine(StringRef line);
-    void SubmitConsoleLine(StringRef line) { SubmitTerminalLine(line); }
     void AppendTerminalInfo(StringRef text);
-    void AppendConsoleInfo(StringRef text) { AppendTerminalInfo(text); }
     void LaunchShortcutAt(usize idx);
     [[nodiscard]] DeckPowerAction PendingPowerAction() const noexcept { return m_pendingPower; }
     void ClearPendingPowerAction() noexcept { m_pendingPower = DeckPowerAction::None; }

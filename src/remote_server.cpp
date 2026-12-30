@@ -849,6 +849,11 @@ void CmdeckRemoteServer::HandleHw(
         w.field("nic", m_session->nic_name());
         w.field("ip", m_session->ip_string());
         w.field("mac", m_session->mac_string());
+        w.field("mtu", m_session->network_mtu());
+        if (const auto* nic = m_session->active_nic()) {
+            w.field("maxMtu", nic->max_mtu());
+            w.field("msiActive", nic->has_rx_irq());
+        }
         w.end_object();
         w.key("storage");
         w.begin_object();
@@ -989,11 +994,57 @@ void CmdeckRemoteServer::HandleHw(
         return;
     }
     if (method == "hw.net") {
+        const auto* nic = m_session->active_nic();
+        const cmdeck::NetDeviceStats ds = nic ? nic->stats() : cmdeck::NetDeviceStats{};
+        const cmdeck::NetStackStats ss = cmdeck::kernel_net_stack().stack_stats();
         w.begin_object();
         w.field("up", m_session->is_network_up());
+        w.field("linkUp", nic ? nic->is_link_up() : false);
         w.field("nic", m_session->nic_name());
         w.field("ip", m_session->ip_string());
         w.field("mac", m_session->mac_string());
+        w.field("mtu", m_session->network_mtu());
+        w.field("maxMtu", nic ? nic->max_mtu() : 1500u);
+        w.field("msiActive", nic ? nic->has_rx_irq() : false);
+        w.key("nicStats");
+        w.begin_object();
+        w.field("rxPackets", ds.rx_packets);
+        w.field("txPackets", ds.tx_packets);
+        w.field("rxBytes", ds.rx_bytes);
+        w.field("txBytes", ds.tx_bytes);
+        w.field("rxFifoOverruns", ds.rx_fifo_overruns);
+        w.field("rxDescOverruns", ds.rx_desc_overruns);
+        w.field("rxCrcErrors", ds.rx_crc_errors);
+        w.field("irqCount", ds.irq_count);
+        w.end_object();
+        w.key("stackStats");
+        w.begin_object();
+        w.field("rxFrames", ss.rx_frames);
+        w.field("txFrames", ss.tx_frames);
+        w.field("txDrops", ss.tx_drops);
+        w.field("rxCsumHwVerified", ss.rx_csum_hw_verified);
+        w.field("ipv4FragmentsRx", ss.ipv4_fragments_rx);
+        w.field("ipv4Reassembled", ss.ipv4_reassembled);
+        w.field("ipv4FragmentsTx", ss.ipv4_fragments_tx);
+        w.field("pmtudEvents", ss.pmtud_events);
+        w.end_object();
+        w.end_object();
+        w.finish();
+        RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
+        return;
+    }
+    if (method == "hw.set_mtu") {
+        const keel::u32 req_mtu = (p && p->is_object() && p->find("mtu"))
+            ? keel::as<keel::u32>(p->find("mtu")->u64_or(0u))
+            : 0u;
+        const keel::Error me = m_session->reconfigure_network_mtu(req_mtu);
+        if (me.is_err()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32602, "Failed to set MTU (unsupported or invalid range)", out);
+            return;
+        }
+        w.begin_object();
+        w.field("ok", true);
+        w.field("mtu", m_session->network_mtu());
         w.end_object();
         w.finish();
         RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
@@ -1355,6 +1406,34 @@ void CmdeckRemoteServer::HandleProc(
             return;
         }
         RemoteRpcSession::FormatResultLine(idRaw, "{\"ok\":true}", out);
+        return;
+    }
+    if (method == "proc.spawn") {
+        keel::StringRef path{};
+        if (p && p->is_object()) {
+            if (const auto* pv = p->find("path"); pv && pv->is_string()) path = pv->str_or();
+        }
+        if (path.empty()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32602, "Missing path", out);
+            return;
+        }
+        keel::StringRef argv_buf[1] = {path};
+        auto sp = cmdeck::process_spawn_file(path, keel::ArrayRef<keel::StringRef>(argv_buf, 1u));
+        if (sp.is_err()) {
+            RemoteRpcSession::FormatErrorLine(idRaw, -32041, "Failed to spawn process", out);
+            return;
+        }
+        void* ph = sp.value();
+        const keel::u64 pid = cmdeck::process_handle_pid(ph);
+        cmdeck::process_close_handle(ph);
+        keel::String res;
+        keel::json::Writer w(res);
+        w.begin_object();
+        w.field("ok", true);
+        w.field("pid", pid);
+        w.end_object();
+        w.finish();
+        RemoteRpcSession::FormatResultLine(idRaw, res.as_ref(), out);
         return;
     }
     if (method == "proc.run") {

@@ -29,7 +29,7 @@ target_include_directories(cmdeck_shell PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(cmdeck_shell PUBLIC guikit::core guikit::sw guikit::gl cmdeck::kernel)
+target_link_libraries(cmdeck_shell PUBLIC guikit::core guikit::plot guikit::sw guikit::gl cmdeck::kernel)
 if(_SHELL_HWY)
     target_link_libraries(cmdeck_shell PRIVATE hwy)
     target_compile_definitions(cmdeck_shell PRIVATE CMDECK_SHELL_WITH_HIGHWAY=1)
@@ -51,17 +51,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
         )
     endif()
 else()
-    if(TARGET numkit::nk_lang AND TARGET numkit::nk_ui)
-        add_library(cmdeck_shell_nk STATIC src/nk_session_host.cpp)
-        add_library(cmdeck::shell_nk ALIAS cmdeck_shell_nk)
-        target_compile_features(cmdeck_shell_nk PUBLIC cxx_std_20)
-        target_include_directories(cmdeck_shell_nk PUBLIC
+    if(TARGET numkit::m_lang AND TARGET numkit::os AND TARGET numkit::math AND TARGET numkit::str AND TARGET numkit::linalg)
+        add_library(cmdeck_shell_m STATIC src/m_session_host.cpp)
+        add_library(cmdeck::shell_m ALIAS cmdeck_shell_m)
+        target_compile_features(cmdeck_shell_m PUBLIC cxx_std_20)
+        target_include_directories(cmdeck_shell_m PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
         )
-        target_link_libraries(cmdeck_shell_nk PUBLIC cmdeck::shell numkit::nk_lang numkit::nk_ui)
+        target_link_libraries(cmdeck_shell_m PUBLIC
+            cmdeck::shell
+            numkit::m_lang
+            numkit::os
+            numkit::math
+            numkit::str
+            numkit::linalg
+        )
+        if(TARGET keel::hwinfo)
+            target_link_libraries(cmdeck_shell_m PRIVATE keel::hwinfo)
+        endif()
         if(COMMAND keel_enforce_guidelines)
-            keel_enforce_guidelines(cmdeck_shell_nk
+            keel_enforce_guidelines(cmdeck_shell_m
                 SCOPE ALL
                 BAN_STL ON
                 BAN_RAW_INTS ALL
@@ -71,18 +81,18 @@ else()
                 ALLOW_STDEXCEPT OFF
                 ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
                 SCAN_DIRS
-                    "${CMAKE_CURRENT_SOURCE_DIR}/include/cmdeck/shell/nk_session_host.hpp"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/nk_session_host.cpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include/cmdeck/shell/m_session_host.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/m_session_host.cpp"
                 WARNINGS ON
                 WARNINGS_AS_ERRORS OFF
             )
         endif()
     endif()
 
-    if(TARGET guikit::native AND TARGET cmdeck_shell_nk)
+    if(TARGET guikit::native AND TARGET cmdeck_shell_m)
         add_executable(cmdeck_shell_host src/host_preview_main.cpp)
         target_compile_features(cmdeck_shell_host PRIVATE cxx_std_20)
-        target_link_libraries(cmdeck_shell_host PRIVATE cmdeck::shell cmdeck::shell_nk guikit::native)
+        target_link_libraries(cmdeck_shell_host PRIVATE cmdeck::shell cmdeck::shell_m guikit::native)
         if(TARGET keel::imagefile)
             target_link_libraries(cmdeck_shell_host PRIVATE keel::imagefile)
             target_compile_definitions(cmdeck_shell_host PRIVATE CMDECK_SHELL_HOST_HAS_IMAGEFILE=1)
@@ -108,9 +118,9 @@ else()
         enable_testing()
         add_executable(test_shell_host tests/test_shell_host.cpp)
         target_link_libraries(test_shell_host PRIVATE cmdeck::shell)
-        if(TARGET cmdeck_shell_nk)
-            target_link_libraries(test_shell_host PRIVATE cmdeck::shell_nk)
-            target_compile_definitions(test_shell_host PRIVATE CMDECK_SHELL_HAS_NK=1)
+        if(TARGET cmdeck_shell_m)
+            target_link_libraries(test_shell_host PRIVATE cmdeck::shell_m)
+            target_compile_definitions(test_shell_host PRIVATE CMDECK_SHELL_HAS_M=1)
         endif()
         add_test(NAME test_shell_host COMMAND test_shell_host)
         if(COMMAND keel_enforce_guidelines)

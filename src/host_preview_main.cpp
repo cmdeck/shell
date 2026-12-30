@@ -1,5 +1,5 @@
 #include "cmdeck/shell/deck_workbench.hpp"
-#include "cmdeck/shell/nk_session_host.hpp"
+#include "cmdeck/shell/m_session_host.hpp"
 #include "cmdeck/shell/remote_server.hpp"
 
 #include "guikit/app/main_window.hpp"
@@ -42,64 +42,36 @@ using keel::u64;
 using keel::u8;
 using keel::usize;
 
-constexpr StringRef kWelcomeNkSource =
-    "// Welcome script for cmdeck (.nk)\n"
-    "os = use(\"os\");\n"
-    "print(\"=== cmdeck welcome.nk ===\");\n"
-    "print(\"OS:\", os.uname());\n"
-    "print(\"CPU temp:\", os.cpuTempC(), \"C\");\n"
-    "mem = os.memory();\n"
-    "print(\"Memory:\", mem.usedMib, \"/\", mem.totalMib, \"MiB\");\n"
-    "print(\"2 * pi =\", 2.0 * pi);\n";
+constexpr StringRef kWelcomeMSource =
+    "% Welcome script for cmdeck (.m)\n"
+    "disp('=== cmdeck welcome.m ===');\n"
+    "fprintf('OS:       %s\\n', uname);\n"
+    "fprintf('CPU temp: %d C\\n', cputemp);\n"
+    "m = mem;\n"
+    "fprintf('Memory:   %d / %d MiB\\n', m.usedMib, m.totalMib);\n"
+    "fprintf('2 * pi =  %.6f\\n', 2 * pi);\n";
 
-constexpr StringRef kSpectrumNkSource =
-    "// Interactive Spectrum Monitor running in a cmdeck ActivityBar UI App Slot\n"
-    "ui = use(\"ui\");\n"
+constexpr StringRef kSignalsMSource =
+    "% Signal & surface analysis demo for cmdeck (.m)\n"
+    "t = linspace(0, 1, 256);\n"
+    "sig = 0.65 * sin(2 * pi * 4 * t) + 0.30 * sin(2 * pi * 11 * t + 0.4);\n"
+    "env = exp(-3.0 * t);\n"
     "\n"
-    "computeWave = fn(freqHz: f64, phase: f64) mat<f64, 1, 128> {\n"
-    "    n = 128;\n"
-    "    t = (0 : n - 1) / n;\n"
-    "    return 0.55 * sin(2.0 * pi * freqHz * t)\n"
-    "         + 0.25 * sin(2.0 * pi * (freqHz * 2.5) * t + phase)\n"
-    "         + 0.15 * cos(2.0 * pi * (freqHz * 0.5) * t);\n"
-    "}\n"
+    "figure('Signal Analysis');\n"
+    "plot(t, sig .* env, 'Damped Signal');\n"
+    "hold on;\n"
+    "plot(t, env, 'Envelope');\n"
+    "xlabel('Time (s)');\n"
+    "ylabel('Amplitude');\n"
+    "title('Damped Multi-Harmonic Signal');\n"
     "\n"
-    "freqHz  = box(5.0);\n"
-    "phase   = box(0.4);\n"
-    "paused  = box(false);\n"
-    "samples = box(computeWave(*freqHz, *phase));\n"
-    "\n"
-    "ui.run(fn() {\n"
-    "    ui.Card(.gap = 12.0, .padding = 16.0) {\n"
-    "        ui.Heading(\"Signal & Spectrum Monitor (.nk + use(\\\"ui\\\"))\");\n"
-    "        ui.Row(.gap = 12.0) {\n"
-    "            if ui.Button(if *paused { \"Resume\" } else { \"Pause\" }) {\n"
-    "                *paused = !(*paused);\n"
-    "            }\n"
-    "            if ui.Button(\"Phase +0.5 rad\", .variant = \"Info\") {\n"
-    "                *phase = *phase + 0.5;\n"
-    "                *samples = computeWave(*freqHz, *phase);\n"
-    "            }\n"
-    "            ui.Label(fmt(\"f = {:.1f} Hz | phase = {:.2f} rad\", *freqHz, *phase));\n"
-    "        }\n"
-    "        fVal = *freqHz;\n"
-    "        if ui.Slider(&fVal, 1.0, 16.0, .format = \"{:.1f} Hz\") {\n"
-    "            *freqHz = fVal;\n"
-    "            *samples = computeWave(*freqHz, *phase);\n"
-    "        }\n"
-    "        pVal = *phase;\n"
-    "        if ui.Slider(&pVal, 0.0, 6.28, .format = \"{:.2f} rad\") {\n"
-    "            *phase = pVal;\n"
-    "            *samples = computeWave(*freqHz, *phase);\n"
-    "        }\n"
-    "        cur = *samples;\n"
-    "        ui.CanvasWidget(.height = 280.0, .draw = fn(canvas, rect) {\n"
-    "            canvas.fillRoundedRect(rect, .radius = 8.0, .color = 0x0F172AFF);\n"
-    "            canvas.strokePolyline(rect, cur, .gridDivs = 8, .minY = -1.2, .maxY = 1.2, .color = 0x38BDF8FF, .lineWidth = 2.0);\n"
-    "            canvas.drawText(rect, \"Live .nk CanvasWidget\", .color = 0x94A3B8FF, .fontSize = 12.0, .align = \"left\");\n"
-    "        });\n"
-    "    }\n"
-    "}, .title = \"Spectrum Monitor\", .width = 960, .height = 640);\n";
+    "[X, Y] = meshgrid(linspace(-3, 3, 40), linspace(-3, 3, 40));\n"
+    "R = sqrt(X.^2 + Y.^2) + 1e-9;\n"
+    "Z = sin(2.2 * R) ./ (0.8 + R);\n"
+    "figure('Radial Field');\n"
+    "surf(X, Y, Z);\n"
+    "title('2D Radial Sinc Field');\n"
+    "disp('Generated 2 figures (Signal Analysis & Radial Field).');\n";
 
 [[nodiscard]] bool write_fake_pe_file(StringRef path, u64 sizeBytes) {
     Array<u8> buf;
@@ -145,7 +117,7 @@ constexpr StringRef kSpectrumNkSource =
     return keel::fs_write_file(path, buf.as_ref()).is_ok();
 }
 
-class HostSandboxDeckBackend final : public IDeckSystemBackend, public INkOsProvider {
+class HostSandboxDeckBackend final : public IDeckSystemBackend, public IMOsProvider {
 public:
     struct SimProc {
         u64 pid = 0u;
@@ -164,14 +136,12 @@ public:
         : m_root(keel::path_normalize(sandboxRoot)),
           m_startMs(as<u64>(keel::monotonic_ns() / 1000000ULL)) {
         seedSandbox();
-        m_nk = keel::make_unique<NkSessionHost>(m_root.as_ref(), *this);
+        m_m = keel::make_unique<MSessionHost>(m_root.as_ref(), *this);
     }
 
-    ~HostSandboxDeckBackend() noexcept override {
-        if (m_nk) m_nk->closeAllApps();
-    }
+    ~HostSandboxDeckBackend() noexcept override = default;
 
-    // --- INkOsProvider telemetry ---
+    // --- IMOsProvider telemetry ---
     [[nodiscard]] String uname() const override {
         return String::from("cmdeck 0.2.0 x86_64 (desktop preview)");
     }
@@ -180,6 +150,11 @@ public:
     }
     [[nodiscard]] keel::Optional<i32> cpuTempC() const noexcept override {
         return 47;
+    }
+    [[nodiscard]] bool hasCustomVfs() const noexcept override { return true; }
+    [[nodiscard]] bool isDirectory(StringRef vfsPath) const override {
+        String host;
+        return resolveSafe(vfsPath, host) && keel::fs_is_dir(host.as_ref());
     }
 
     [[nodiscard]] bool resolveSafe(StringRef vfsPath, String& outHost) const {
@@ -204,7 +179,7 @@ public:
         const String d3 = keel::path_join(m_root.as_ref(), "data/scripts");
         const String d4 = keel::path_join(m_root.as_ref(), "data/etc");
         const String d5 = keel::path_join(m_root.as_ref(), "data/logs");
-        const String d6 = keel::path_join(m_root.as_ref(), "data/numkit/packages/deck_info");
+        const String d6 = keel::path_join(m_root.as_ref(), "data/m/packages");
         const String d7 = keel::path_join(m_root.as_ref(), "boot/EFI/BOOT");
         keel::discard(keel::fs_create_dirs(d1.as_ref()));
         keel::discard(keel::fs_create_dirs(d2.as_ref()));
@@ -220,17 +195,18 @@ public:
         const String drvPath = keel::path_join(d2.as_ref(), "diag.drv");
         if (!keel::fs_exists(drvPath.as_ref())) keel::discard(write_fake_drv_file(drvPath.as_ref()));
 
-        const String welcomePath = keel::path_join(d3.as_ref(), "welcome.nk");
-        keel::discard(keel::fs_write_text(welcomePath.as_ref(), kWelcomeNkSource));
+        const String welcomePath = keel::path_join(d3.as_ref(), "welcome.m");
+        keel::discard(keel::fs_write_text(welcomePath.as_ref(), kWelcomeMSource));
 
-        const String specPath = keel::path_join(d3.as_ref(), "spectrum.nk");
-        keel::discard(keel::fs_write_text(specPath.as_ref(), kSpectrumNkSource));
+        const String sigPath = keel::path_join(d3.as_ref(), "signals.m");
+        keel::discard(keel::fs_write_text(sigPath.as_ref(), kSignalsMSource));
 
-        const String pkgModPath = keel::path_join(d6.as_ref(), "mod.nk");
+        const String pkgModPath = keel::path_join(d6.as_ref(), "deck_banner.m");
         keel::discard(keel::fs_write_text(pkgModPath.as_ref(),
-            "// Sample drop-in NumKit extension package in /data/numkit/packages\n"
-            "os = use(\"os\");\n"
-            "pub banner = fn() str { return \"cmdeck :: \" + os.uname(); }\n"));
+            "% Sample drop-in M package function in /data/m/packages\n"
+            "function s = deck_banner()\n"
+            "    s = sprintf('cmdeck :: %s', uname);\n"
+            "end\n"));
 
         const String logPath = keel::path_join(d5.as_ref(), "boot.log");
         keel::discard(keel::fs_write_text(logPath.as_ref(),
@@ -331,7 +307,7 @@ public:
     Error removePath(StringRef vfsPath) override {
         String host;
         if (!resolveSafe(vfsPath, host)) return Error{ErrorCode::InvalidArgument, 0};
-        return keel::fs_remove(host.as_ref());
+        return keel::fs_remove_all(host.as_ref());
     }
 
     Error renamePath(StringRef oldPath, StringRef newPath) override {
@@ -347,6 +323,35 @@ public:
     }
 
     bool launchApp(StringRef vfsPath, StringRef args, StringRef cwd, String& outMsg) override {
+        DeckRunResult rr{};
+        const bool ok = runAppCapture(vfsPath, args, cwd, rr);
+        char mb[128]{};
+        if (ok) {
+            outMsg.assign(keel::format_buf(mb, "Launched {} (PID {}) -> exit {}",
+                                           keel::path_basename(vfsPath), rr.pid, rr.exit_code));
+        } else {
+            outMsg = rr.stderr_text.empty() ? String::from("Launch failed") : keel::move(rr.stderr_text);
+        }
+        return ok;
+    }
+
+    bool runAppCapture(StringRef vfsPath, StringRef args, StringRef cwd, DeckRunResult& outRes) override {
+        outRes = DeckRunResult{};
+        if (vfsPath.ends_with(".m")) {
+            String scriptOut;
+            const bool ok = runMScript(vfsPath, scriptOut, 1u);
+            outRes.pid = 0u;
+            outRes.exit_code = ok ? 0 : 1;
+            if (ok) outRes.stdout_text = keel::move(scriptOut);
+            else outRes.stderr_text = keel::move(scriptOut);
+            return ok;
+        }
+        String hostPath;
+        if (!resolveSafe(vfsPath, hostPath) || !keel::fs_exists(hostPath.as_ref())) {
+            outRes.exit_code = 127;
+            outRes.stderr_text = keel::format("Executable not found: {}", vfsPath);
+            return false;
+        }
         keel::LockGuard<keel::Mutex> lk(m_mtx);
         SimProc sp{};
         sp.pid = m_nextPid++;
@@ -358,19 +363,20 @@ public:
         sp.exitCode = 0;
         char ob[256]{};
         sp.stdoutText.assign(keel::format_buf(
-            ob, "Hello from cmdeck Ring-3 {}! pid={} args='{}' uptime_ms={}\n",
-            sp.name.as_ref(), sp.pid, args,
+            ob, "Hello from cmdeck Ring-3 {}! pid={} cwd='{}' args='{}' uptime_ms={}\n",
+            sp.name.as_ref(), sp.pid, sp.cwd.as_ref(), args,
             (sp.startMs - m_startMs) + 42000u
         ));
-        char mb[128]{};
-        outMsg.assign(keel::format_buf(mb, "Launched {} (PID {}) -> exit 0", sp.name.as_ref(), sp.pid));
+        outRes.pid = sp.pid;
+        outRes.exit_code = sp.exitCode;
+        outRes.stdout_text = sp.stdoutText.clone();
         m_procs.push_back(keel::move(sp));
         return true;
     }
 
-    bool runNkScript(StringRef vfsPath, String& outMsg, u64& outOpenedUiAppId) override {
-        if (!m_nk) return false;
-        return m_nk->runScriptFile(vfsPath, outMsg, outOpenedUiAppId);
+    bool runMScript(StringRef vfsPath, String& outMsg, u64 sessionId) override {
+        if (!m_m) return false;
+        return m_m->runScriptFile(vfsPath, outMsg, sessionId);
     }
 
     bool loadDriver(StringRef vfsPath, String& outMsg) override {
@@ -379,36 +385,75 @@ public:
         return true;
     }
 
-    bool evalNkRepl(StringRef line, String& outText, bool& outIsError, u64& outOpenedUiAppId) override {
-        if (!m_nk) return false;
-        return m_nk->evalReplLine(line, outText, outIsError, outOpenedUiAppId);
+    bool evalMRepl(StringRef line, String& outText, bool& outIsError, bool& outClearedScreen) override {
+        if (!m_m) return false;
+        return m_m->evalReplLine(line, outText, outIsError, outClearedScreen);
     }
 
-    bool isNkReplIncomplete(StringRef code) const noexcept override {
-        return NkSessionHost::isIncompleteInput(code);
+    bool isMReplIncomplete(StringRef code) const noexcept override {
+        return MSessionHost::isIncompleteInput(code);
     }
 
-    void resetNkRepl() override {
-        if (m_nk) m_nk->resetRepl();
+    void resetMRepl() override {
+        if (m_m) m_m->resetRepl();
     }
 
-    bool isNkRuntimeAvailable() const noexcept override { return m_nk != nullptr; }
-
-    void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const override {
-        if (m_nk) {
-            m_nk->listRunningApps(out);
+    u64 createMSession(StringRef initialCwd) override {
+        return m_m ? m_m->createSession(initialCwd) : 1u;
+    }
+    void closeMSession(u64 sessionId) override {
+        if (m_m) m_m->closeSession(sessionId);
+    }
+    void resetMSession(u64 sessionId) override {
+        if (m_m) m_m->resetSession(sessionId);
+    }
+    String getMSessionCwd(u64 sessionId) const override {
+        return m_m ? m_m->getSessionCwd(sessionId) : String{};
+    }
+    void setMSessionCwd(u64 sessionId, StringRef vfsPath) override {
+        if (m_m) m_m->setSessionCwd(sessionId, vfsPath);
+    }
+    bool evalMSession(u64 sessionId, StringRef line, String& outText, bool& outIsError, bool& outClearedScreen) override {
+        if (!m_m) return false;
+        return m_m->evalSessionLine(sessionId, line, outText, outIsError, outClearedScreen);
+    }
+    void listMSessionVars(u64 sessionId, Array<DeckWorkspaceVar>& out) const override {
+        if (m_m) m_m->listSessionVariables(sessionId, out);
+        else out.clear();
+    }
+    bool removeMSessionVar(u64 sessionId, StringRef varName) override {
+        return m_m ? m_m->removeSessionVariable(sessionId, varName) : false;
+    }
+    void clearMSessionVars(u64 sessionId) override {
+        if (m_m) m_m->clearSessionVariables(sessionId);
+    }
+    void completeMSession(u64 sessionId,
+                          StringRef input,
+                          usize cursorByte,
+                          Array<String>& outCandidates,
+                          usize& outReplaceStart,
+                          usize& outReplaceEnd) const override {
+        if (m_m) {
+            m_m->completeSessionInput(sessionId, input, cursorByte, outCandidates, outReplaceStart, outReplaceEnd);
         } else {
-            out.clear();
+            outCandidates.clear();
+            outReplaceStart = cursorByte;
+            outReplaceEnd = cursorByte;
         }
     }
-
-    void renderRunningUiApp(u64 appId, guikit::Context& ui) override {
-        if (m_nk) m_nk->renderRunningApp(appId, ui);
+    guikit::plot::IFigureHost* getMFigureHost(u64 sessionId) noexcept override {
+        return m_m ? m_m->sessionFigureHost(sessionId) : nullptr;
     }
 
-    void closeRunningUiApp(u64 appId) override {
-        if (m_nk) m_nk->closeRunningApp(appId);
+    bool isMRuntimeAvailable() const noexcept override { return m_m != nullptr; }
+
+    void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const override {
+        out.clear();
     }
+
+    void renderRunningUiApp(u64, guikit::Context&) override {}
+
+    void closeRunningUiApp(u64) override {}
 
     void pollAndSnapshot(DeckSystemSnapshot& out) override {
         const u64 nowMs = as<u64>(keel::monotonic_ns() / 1000000ULL);
@@ -448,7 +493,7 @@ public:
         out.boot_current = 0x0002u;
         out.has_boot_next = bootNextSnap;
         out.boot_next = bootNextSnap ? 0x0002u : 0x0000u;
-        out.nk_available = true;
+        out.m_available = true;
 
         String efiPath, bakPath;
         if (resolveSafe("/boot/EFI/BOOT/BOOTX64.EFI", efiPath)) {
@@ -529,7 +574,7 @@ public:
             }
         }
 
-        // Also show running `.nk` UI apps inside the Processes list.
+        // Also show any active ActivityBar UI app slots inside the Processes list.
         Array<DeckRunningUiAppInfo> rApps{};
         listRunningUiApps(rApps);
         for (usize i = 0u; i < rApps.size(); ++i) {
@@ -680,7 +725,7 @@ private:
     bool m_bootNextArmed = false;
     DeckPowerAction m_power = DeckPowerAction::None;
     Array<SimProc> m_procs{};
-    keel::UniquePtr<NkSessionHost> m_nk{};
+    keel::UniquePtr<MSessionHost> m_m{};
 };
 
 class HeadlessSwWindow final : public guikit::IPlatformWindow {
@@ -742,21 +787,18 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     }
     win.SetRenderCallback([&](guikit::Context& ui) { wb.Render(ui, &win); });
 
-    // Pre-populate Console with live NumKit REPL commands (including `os = use("os")`).
+    // Pre-populate Terminal with two sessions, OS commands, Workspace variables, and live Figures.
     wb.RefreshAll(&win);
-    wb.SubmitConsoleLine("os = use(\"os\")");
-    wb.SubmitConsoleLine("os.uname()");
-    wb.SubmitConsoleLine("os.disks()");
-    wb.SubmitConsoleLine("x = 21");
-    wb.SubmitConsoleLine("x * 2");
-
-    // Pre-launch spectrum.nk so its UI app slot appears on the ActivityBar in all shots.
-    String launchMsg;
-    u64 specAppId = 0u;
-    const bool specOk = backend.runNkScript("/data/scripts/spectrum.nk", launchMsg, specAppId);
-    if (!specOk) {
-        keel::println("[WARN] spectrum.nk failed to launch: {}", launchMsg.as_ref());
-    }
+    keel::discard(wb.CreateTerminalSession("/boot/EFI/BOOT"));
+    wb.SetActiveTerminalSession(0u);
+    wb.SubmitTerminalLine("cd /data/scripts");
+    wb.SubmitTerminalLine("ls");
+    wb.SubmitTerminalLine("t = linspace(0, 1, 200);");
+    wb.SubmitTerminalLine("sig = sin(2 * pi * 3 * t) + 0.35 * cos(2 * pi * 9 * t);");
+    wb.SubmitTerminalLine("gain = 42");
+    wb.SubmitTerminalLine("host = uname");
+    wb.SubmitTerminalLine("figure('Harmonic Signal'); plot(t, sig, 'Composite'); hold on; plot(t, 0.6 * sin(2 * pi * 3 * t), 'Carrier 3 Hz'); xlabel('Time (s)'); ylabel('Amplitude');");
+    wb.SubmitTerminalLine("env = exp(-3.2 * t) .* cos(2 * pi * 6 * t); figure('Damped Impulse'); plot(t, env, 'Response'); xlabel('Time (s)');");
     wb.RefreshAll(&win);
 
     bool allOk = true;
@@ -771,22 +813,17 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     snap("01_shortcuts.png");
 
     wb.SetSection(DeckSection::Commander);
-    wb.SetCommanderPanePath(0u, "/data/scripts", "spectrum.nk");
+    wb.SetCommanderPanePath(0u, "/data/scripts", "signals.m");
     wb.SetCommanderPanePath(1u, "/boot/EFI/BOOT");
     wb.SetCommanderQuickView(false);
     snap("02_commander.png");
 
-    keel::discard(wb.OpenCommanderEditor("/data/scripts/spectrum.nk"));
+    keel::discard(wb.OpenCommanderEditor("/data/scripts/signals.m"));
     snap("02b_commander_editor.png");
     wb.CloseCommanderSubView();
 
     wb.SetSection(DeckSection::Terminal);
-    snap("03_terminal_nk.png");
-
-    if (specAppId != 0u) {
-        wb.SetActiveUiApp(specAppId, false);
-        snap("04_running_ui_app.png");
-    }
+    snap("03_terminal_m.png");
 
     wb.SetSection(DeckSection::Processes);
     wb.SetProcessesTab(0);
@@ -804,7 +841,6 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     snap("08_power_modal.png");
 
     win.Shutdown();
-    backend.closeRunningUiApp(specAppId);
     return allOk ? 0 : 1;
 }
 #endif

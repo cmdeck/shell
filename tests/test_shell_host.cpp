@@ -2,11 +2,12 @@
 #include "cmdeck/shell/input_keymap.hpp"
 #include "cmdeck/shell/remote_server.hpp"
 #include "cmdeck/shell/wc_presenter.hpp"
-#if defined(CMDECK_SHELL_HAS_NK)
-#include "cmdeck/shell/nk_session_host.hpp"
+#if defined(CMDECK_SHELL_HAS_M)
+#include "cmdeck/shell/m_session_host.hpp"
 #endif
 #include "keel/array.h"
 #include "keel/core.h"
+#include "keel/exception.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 
@@ -53,7 +54,7 @@ keel::i32 main() {
     check(parsed[0].target.as_ref() == defaults[0].target.as_ref(), "shortcuts.roundtrip_target");
 
     // Monogram & PCIe class helpers.
-    check(MakeAppMonogram("Spectrum Monitor").as_ref() == "SM", "workbench.monogram_sm");
+    check(MakeAppMonogram("Signal Monitor").as_ref() == "SM", "workbench.monogram_sm");
     check(ClassifyPcieClass(0x01u, 0x08u) == "NVMe Storage", "workbench.pcie_nvme");
     check(ClassifyPcieClass(0x02u, 0x00u) == "Ethernet NIC", "workbench.pcie_nic");
 
@@ -87,63 +88,387 @@ keel::i32 main() {
     check(!ValidatePeEfiBinary(peSmall.as_ref(), 0x8664u, peErr), "ota.pe_reject_truncated");
     check(!ValidatePeEfiBinary(peBadMz.as_ref(), 0x8664u, peErr), "ota.pe_reject_bad_mz");
 
-#if defined(CMDECK_SHELL_HAS_NK)
-    auto tmpDir = keel::fs_create_temp_dir("cmdeck_nk_test_");
+    // Terminal session ordinal reuse, symmetric persistence across restarts, and legacy stale-tab pruning.
+    {
+        struct MockCfgBackend final : IDeckSystemBackend {
+            keel::String uiCfg{};
+            keel::String shortcutsCfg{};
+            keel::String mHistoryCfg{};
+            keel::u64 nextSid = 2u;
+
+            keel::Error listDir(keel::StringRef, keel::Array<DeckDirEntry>& out) override { out.clear(); return keel::Error::ok(); }
+            keel::Error readTextPreview(keel::StringRef, keel::usize, keel::String& out) override { out.clear(); return keel::Error::ok(); }
+            keel::Error readEditableText(keel::StringRef, keel::usize, keel::String& out, bool& bin) override { out.clear(); bin = false; return keel::Error::ok(); }
+            keel::Error readTextConfig(keel::StringRef p, keel::String& out) override {
+                if (p == "/data/etc/ui.cfg" && !uiCfg.empty()) { out = uiCfg.clone(); return keel::Error::ok(); }
+                if (p == "/data/etc/shortcuts.cfg" && !shortcutsCfg.empty()) { out = shortcutsCfg.clone(); return keel::Error::ok(); }
+                if (p == "/data/etc/m_history.cfg" && !mHistoryCfg.empty()) { out = mHistoryCfg.clone(); return keel::Error::ok(); }
+                return keel::Error{keel::ErrorCode::NotFound, 0};
+            }
+            keel::Error writeTextConfig(keel::StringRef p, keel::StringRef c) override {
+                if (p == "/data/etc/ui.cfg") uiCfg = keel::String::from(c);
+                else if (p == "/data/etc/shortcuts.cfg") shortcutsCfg = keel::String::from(c);
+                else if (p == "/data/etc/m_history.cfg") mHistoryCfg = keel::String::from(c);
+                return keel::Error::ok();
+            }
+            keel::Error makeDir(keel::StringRef) override { return keel::Error::ok(); }
+            keel::Error removePath(keel::StringRef) override { return keel::Error::ok(); }
+            keel::Error renamePath(keel::StringRef, keel::StringRef) override { return keel::Error::ok(); }
+            keel::Error copyFile(keel::StringRef, keel::StringRef) override { return keel::Error::ok(); }
+            bool launchApp(keel::StringRef, keel::StringRef, keel::StringRef, keel::String&) override { return false; }
+            bool runMScript(keel::StringRef, keel::String&, keel::u64) override { return false; }
+            bool loadDriver(keel::StringRef, keel::String&) override { return false; }
+            bool evalMRepl(keel::StringRef, keel::String& out, bool& err, bool& cleared) override {
+                out.assign("ok");
+                err = false;
+                cleared = false;
+                return true;
+            }
+            void resetMRepl() override {}
+            bool isMRuntimeAvailable() const noexcept override { return true; }
+            keel::u64 createMSession(keel::StringRef) override { return nextSid++; }
+            void listRunningUiApps(keel::Array<DeckRunningUiAppInfo>& out) const override { out.clear(); }
+            void renderRunningUiApp(keel::u64, guikit::Context&) override {}
+            void closeRunningUiApp(keel::u64) override {}
+            void pollAndSnapshot(DeckSystemSnapshot& out) override {
+                out = DeckSystemSnapshot{};
+                out.data_mounted = true;
+                out.m_available = true;
+            }
+            bool killProcess(keel::u64, keel::String&) override { return false; }
+            void clearFinishedProcesses() override {}
+            void readProcessOutput(keel::u64, keel::String&, keel::String&) override {}
+            void readKernelLog(keel::String&) override {}
+            bool rescanUsbHotplug(keel::String&) override { return true; }
+            bool applyNetworkIpv4(keel::StringRef, keel::String&) override { return true; }
+            bool armBootNext(keel::String&) override { return true; }
+            bool clearBootNext(keel::String&) override { return true; }
+            bool rollbackOtaEfi(keel::String&) override { return false; }
+            void requestPowerAction(DeckPowerAction) noexcept override {}
+            bool isHostPreview() const noexcept override { return true; }
+        };
+
+        MockCfgBackend mock;
+        {
+            DeckWorkbench wb1(mock);
+            wb1.RefreshAll();
+            check(wb1.TerminalSessionCount() == 1u && wb1.TerminalSessionOrdinal(0u) == 1u, "term.init_session_1");
+            keel::discard(wb1.CreateTerminalSession("/data/scripts"));
+            keel::discard(wb1.CreateTerminalSession("/boot/EFI/BOOT"));
+            check(wb1.TerminalSessionCount() == 3u, "term.three_sessions_created");
+            check(wb1.TerminalSessionOrdinal(1u) == 2u && wb1.TerminalSessionOrdinal(2u) == 3u, "term.ordinals_1_2_3");
+
+            // Close Session 2 -> next created session must reuse ordinal 2 (not jump to 4).
+            wb1.CloseTerminalSession(1u);
+            check(wb1.TerminalSessionCount() == 2u, "term.after_close_2");
+            keel::discard(wb1.CreateTerminalSession("/data/apps"));
+            check(wb1.TerminalSessionCount() == 3u && wb1.TerminalSessionOrdinal(2u) == 2u, "term.reuses_lowest_free_ordinal");
+            wb1.SetTerminalSessionTitle(1u, "Boot Ops");
+            wb1.SetTerminalSessionTitle(2u, "Plots & Signals");
+            check(wb1.TerminalSessionTitle(1u) == "Boot Ops", "term.custom_title_applied");
+            wb1.SubmitTerminalLine("x = linspace(0, 1, 64);");
+            wb1.SubmitTerminalLine("function y = dbl(v)\n  y = v * 2;\nend");
+            wb1.SetActiveTerminalSession(1u); // Session 3 (`/boot/EFI/BOOT`, `"Boot Ops"`)
+        }
+
+        // Restart workbench against saved `mock.uiCfg` & `mock.mHistoryCfg` -> sessions, titles, cwds, active tab, and REPL history restore!
+        {
+            DeckWorkbench wb2(mock);
+            wb2.RefreshAll();
+            check(wb2.TerminalSessionCount() == 3u, "term.persist_restores_count");
+            check(wb2.TerminalSessionOrdinal(0u) == 1u && wb2.TerminalSessionCwd(0u) == "/data", "term.persist_s1_cwd");
+            check(wb2.TerminalSessionOrdinal(1u) == 3u && wb2.TerminalSessionCwd(1u) == "/boot/EFI/BOOT", "term.persist_s3_cwd");
+            check(wb2.TerminalSessionOrdinal(2u) == 2u && wb2.TerminalSessionCwd(2u) == "/data/apps", "term.persist_s2_cwd");
+            check(wb2.TerminalSessionTitle(0u) == "Session 1", "term.persist_s1_default_title");
+            check(wb2.TerminalSessionTitle(1u) == "Boot Ops", "term.persist_s3_custom_title");
+            check(wb2.TerminalSessionTitle(2u) == "Plots & Signals", "term.persist_s2_custom_title");
+            check(wb2.ActiveTerminalSession() == 1u, "term.persist_active_tab");
+            check(wb2.TerminalReplHistory().size() == 2u &&
+                  wb2.TerminalReplHistory()[0].as_ref() == "x = linspace(0, 1, 64);" &&
+                  wb2.TerminalReplHistory()[1].as_ref() == "function y = dbl(v)\n  y = v * 2;\nend",
+                  "term.persist_multiline_repl_history");
+
+            // Reset custom title back to default
+            wb2.SetTerminalSessionTitle(1u, "");
+            check(wb2.TerminalSessionTitle(1u) == "Session 3", "term.reset_custom_title_to_default");
+
+            // Split `term_sess_2` to the right of `term_sess_1`, focus `term_sess_2`, and press `+ New` ->
+            // new `term_sess_4` must dock into `term_sess_2`'s right split (not `term_sess_1`'s left split)!
+            auto& dl = wb2.TerminalDockLayout();
+            const keel::u32 s1NodeBefore = dl.FindPanelNode("term_sess_1");
+            check(s1NodeBefore != guikit::kDockInvalidNode, "term.split_s1_exists");
+            check(dl.MovePanelToNode("term_sess_2", s1NodeBefore, guikit::DockSide::Right, 0.5f), "term.split_s2_right");
+            wb2.SetActiveTerminalSession(2u); // focus `term_sess_2` in right split
+            keel::discard(wb2.CreateTerminalSession("/data/m/packages"));
+            check(wb2.TerminalSessionCount() == 4u && wb2.TerminalSessionOrdinal(3u) == 4u, "term.split_new_s4");
+            check(dl.FindPanelNode("term_sess_4") == dl.FindPanelNode("term_sess_2") &&
+                  dl.FindPanelNode("term_sess_4") != dl.FindPanelNode("term_sess_1"),
+                  "term.split_new_anchors_to_active_split");
+        }
+
+        // Legacy / corrupted `ui.cfg` with orphaned `term_sess_7,term_sess_8` and no `term_sess=` entries -> pruned cleanly!
+        mock.uiCfg.assign("term_dock=H(0.23,TC(0;term_workspace),H(0.72,T(2;term_sess_1,term_sess_7,term_sess_8),TC(0;term_figures)))\n");
+        {
+            DeckWorkbench wb3(mock);
+            wb3.RefreshAll();
+            check(wb3.TerminalSessionCount() == 1u && wb3.TerminalSessionOrdinal(0u) == 1u, "term.legacy_single_live_session");
+            check(mock.uiCfg.as_ref().find("term_sess_7") == keel::kInvalidIndex &&
+                  mock.uiCfg.as_ref().find("term_sess_8") == keel::kInvalidIndex,
+                  "term.legacy_orphans_pruned_and_resaved");
+        }
+    }
+
+#if defined(CMDECK_SHELL_HAS_M)
+    try {
+    auto tmpDir = keel::fs_create_temp_dir("cmdeck_m_test_");
     if (tmpDir.is_ok()) {
-        struct TestOsProvider final : INkOsProvider {
+        struct TestOsProvider final : IMOsProvider {
             keel::Optional<keel::i32> temp = 42;
             keel::String uname() const override { return keel::String::from("cmdeck-test-os"); }
             keel::Optional<keel::i32> cpuTempC() const noexcept override { return temp; }
         };
         TestOsProvider osProv;
-        NkSessionHost nk(tmpDir.value().as_ref(), osProv);
+        keel::discard(keel::fs_create_dirs(keel::path_join(tmpDir.value().as_ref(), "data").as_ref()));
+        MSessionHost mh(tmpDir.value().as_ref(), osProv);
 
-        const keel::String pkgDir = keel::path_join(tmpDir.value().as_ref(), "data/numkit/packages/deck_test_pkg");
+        const keel::String pkgDir = keel::path_join(tmpDir.value().as_ref(), "data/m/packages");
         keel::discard(keel::fs_create_dirs(pkgDir.as_ref()));
         keel::discard(keel::fs_write_text(
-            keel::path_join(pkgDir.as_ref(), "mod.nk").as_ref(),
-            "pub greet = fn() str { return \"hello-from-pkg\"; }\n"));
+            keel::path_join(pkgDir.as_ref(), "deck_greet.m").as_ref(),
+            "function s = deck_greet()\n    s = 'hello-from-m-pkg';\nend\n"));
 
         keel::String out;
         bool isErr = false;
-        keel::u64 appId = 0u;
-        check(nk.evalReplLine("x = 21", out, isErr, appId) && !isErr, "nk.repl_assign_x");
-        check(nk.evalReplLine("x * 2", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
-              "nk.repl_persists_x");
-        check(nk.evalReplLine("x = \"ok\"", out, isErr, appId) && !isErr && out.as_ref().find("ok") != keel::kInvalidIndex,
-              "nk.repl_retype_x");
-        check(nk.evalReplLine("Pt = struct { a: f64; b: f64; sum = fn(self) f64 { return self.a + self.b; } }", out, isErr, appId) && !isErr,
-              "nk.repl_define_struct");
-        check(nk.evalReplLine("p = Pt(10.0, 32.0)", out, isErr, appId) && !isErr, "nk.repl_construct_struct");
-        check(nk.evalReplLine("p.sum()", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
-              "nk.repl_struct_method");
-        check(nk.evalReplLine("os = use(\"os\")", out, isErr, appId) && !isErr, "nk.repl_use_os");
-        check(nk.evalReplLine("os.uname()", out, isErr, appId) && !isErr && out.as_ref().find("cmdeck-test-os") != keel::kInvalidIndex,
-              "nk.repl_os_uname");
-        check(nk.evalReplLine("os.cpuTempC()", out, isErr, appId) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
-              "nk.repl_os_temp");
+        bool cleared = false;
+
+        // Basic expressions, `;` suppression, `ans`, dynamic retyping, functions, and structs.
+        check(mh.evalReplLine("x = 21;", out, isErr, cleared) && !isErr && out.empty(), "m.repl_assign_suppressed");
+        check(mh.evalReplLine("x * 2", out, isErr, cleared) && !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "m.repl_persists_x");
+        check(mh.evalReplLine("ans + 8", out, isErr, cleared) && !isErr && out.as_ref().find("50") != keel::kInvalidIndex,
+              "m.repl_ans_updates");
+        check(mh.evalReplLine("x = 'ok'", out, isErr, cleared) && !isErr && out.as_ref().find("ok") != keel::kInvalidIndex,
+              "m.repl_retype_x");
+        check(mh.evalReplLine("p = struct('a', 10, 'b', 32); p.a + p.b", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "m.repl_struct_fields");
+        check(mh.evalReplLine("function y = add_two(v)\n    y = v + 2;\nend\nadd_two(40)", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("42") != keel::kInvalidIndex,
+              "m.repl_local_function");
+
+        // OS telemetry & process validation (both command-style and function-style).
+        check(mh.evalReplLine("uname", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("cmdeck-test-os") != keel::kInvalidIndex,
+              "m.repl_os_uname");
+        check(mh.evalReplLine("sprintf('OS: %s', uname)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("OS: cmdeck-test-os") != keel::kInvalidIndex,
+              "m.repl_os_uname_sprintf_str");
+        check(mh.evalReplLine("[u_str, u_info] = uname('-a'); isstruct(u_info) && isstruct(sysinfo)", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.repl_os_uname_two_out_and_sysinfo");
+        check(mh.evalReplLine("cputemp", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("42") != keel::kInvalidIndex,
+              "m.repl_os_temp");
         osProv.temp = keel::kNullOpt;
-        check(nk.evalReplLine("os.cpuTempC() == none", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
-              "nk.repl_os_temp_none");
-        check(nk.evalReplLine("mem = os.memory()", out, isErr, appId) && !isErr, "nk.repl_os_memory_struct");
-        check(nk.evalReplLine("mem.totalMib >= 0", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
-              "nk.repl_os_memory_field");
-        check(nk.evalReplLine("net = os.network()", out, isErr, appId) && !isErr, "nk.repl_os_network_struct");
-        check(nk.evalReplLine("net.up == false", out, isErr, appId) && !isErr && out.as_ref().find("true") != keel::kInvalidIndex,
-              "nk.repl_os_network_field");
-        check(nk.evalReplLine("os.kill(.pid = 101)", out, isErr, appId) && !isErr, "nk.repl_os_named_arg");
-        check(!nk.evalReplLine("os.kill(.bad = 101)", out, isErr, appId) && isErr, "nk.repl_os_unknown_named_arg");
-        check(!nk.evalReplLine("os.kill(\"bad\")", out, isErr, appId) && isErr, "nk.repl_os_static_typecheck");
-        check(NkSessionHost::isIncompleteInput("add2 = fn(x: i64) i64 {"), "nk.repl_incomplete_open_brace");
-        check(!NkSessionHost::isIncompleteInput("add2 = fn(x: i64) i64 { return x + 2; }"), "nk.repl_complete_fn");
-        check(nk.evalReplLine("d = use(\"deck_test_pkg\")", out, isErr, appId) && !isErr, "nk.repl_use_pkg");
-        check(nk.evalReplLine("d.greet()", out, isErr, appId) && !isErr && out.as_ref().find("hello-from-pkg") != keel::kInvalidIndex,
-              "nk.repl_pkg_call");
-        nk.resetRepl();
-        check(!nk.evalReplLine("x + 1", out, isErr, appId) && isErr, "nk.repl_reset_clears_vars");
+        check(mh.evalReplLine("isempty(cputemp)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.repl_os_temp_empty");
+        check(mh.evalReplLine("m = mem; m.totalMib >= 0", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.repl_os_mem_struct");
+        check(mh.evalReplLine("n = net; n.up == false", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.repl_os_net_struct");
+        check(mh.evalReplLine("kill 101", out, isErr, cleared) && !isErr, "m.repl_kill_command_syntax");
+        check(mh.evalReplLine("kill(101);", out, isErr, cleared) && !isErr, "m.repl_kill_fn_syntax");
+        check(!mh.evalReplLine("kill('bad')", out, isErr, cleared) && isErr, "m.repl_kill_reject_bad_pid");
+
+        // Multi-line incomplete input scanner (`function ... end`, `[1, 2`, `...`, `%{`).
+        check(MSessionHost::isIncompleteInput("function y = f(x)"), "m.incomplete_function");
+        check(MSessionHost::isIncompleteInput("A = [1, 2,"), "m.incomplete_bracket");
+        check(MSessionHost::isIncompleteInput("y = 1 + ..."), "m.incomplete_ellipsis");
+        check(!MSessionHost::isIncompleteInput("function y = f(x)\n  y = x + 1;\nend"), "m.complete_function");
+
+        // Drop-in `.m` package lookup in `/data/m/packages` and `clc` clear-screen hook.
+        check(mh.evalReplLine("deck_greet()", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("hello-from-m-pkg") != keel::kInvalidIndex,
+              "m.repl_pkg_call");
+        check(mh.evalReplLine("clc", out, isErr, cleared) && !isErr && cleared, "m.repl_clc_clears_screen");
+
+        mh.resetRepl();
+        check(!mh.evalReplLine("x + 1", out, isErr, cleared) && isErr, "m.repl_reset_clears_vars");
+
+        // Multi-session isolation, command-syntax VFS navigation (`pwd`, `mkdir`, `cd`, `cat`, `cp`, `mv`, `rm`), Workspace, and Figures.
+        const keel::u64 s2 = mh.createSession("/data");
+        check(s2 > 1u, "m.multi_session_id");
+        keel::Array<DeckWorkspaceVar> wsVars;
+        mh.listSessionVariables(s2, wsVars);
+        check(wsVars.empty(), "m.workspace_clean_on_init");
+
+        check(mh.evalSessionLine(1u, "alpha = 100;", out, isErr, cleared) && !isErr, "m.s1_set_alpha");
+        check(!mh.evalSessionLine(s2, "alpha + 1", out, isErr, cleared) && isErr, "m.s2_isolated_from_s1");
+
+        check(mh.evalSessionLine(s2, "pwd", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("/data") != keel::kInvalidIndex,
+              "m.s2_pwd_default");
+        check(mh.evalSessionLine(s2, "mkdir work", out, isErr, cleared) && !isErr, "m.s2_mkdir_cmd");
+        check(mh.evalSessionLine(s2, "cd work", out, isErr, cleared) && !isErr, "m.s2_cd_cmd");
+        check(mh.getSessionCwd(s2).as_ref() == "/data/work", "m.s2_cwd_updated");
+        check(mh.getSessionCwd(1u).as_ref() == "/data", "m.s1_cwd_independent");
+        check(mh.evalSessionLine(s2, "writefile('note.txt', 'hello-m-vfs');", out, isErr, cleared) && !isErr, "m.s2_writefile");
+        check(mh.evalSessionLine(s2, "cat note.txt", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("hello-m-vfs") != keel::kInvalidIndex,
+              "m.s2_cat_cmd");
+        check(mh.evalSessionLine(s2, "cp note.txt copy.txt", out, isErr, cleared) && !isErr, "m.s2_cp_cmd");
+        check(mh.evalSessionLine(s2, "mv copy.txt moved.txt", out, isErr, cleared) && !isErr, "m.s2_mv_cmd");
+        check(mh.evalSessionLine(s2, "items = dir('*.txt'); numel(items)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("2") != keel::kInvalidIndex,
+              "m.s2_dir_glob_filter");
+        check(mh.evalSessionLine(s2, "ls *.txt", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("note.txt") != keel::kInvalidIndex &&
+              out.as_ref().find("moved.txt") != keel::kInvalidIndex,
+              "m.s2_ls_glob_cmd");
+        check(mh.evalSessionLine(s2, "rm moved.txt", out, isErr, cleared) && !isErr, "m.s2_rm_cmd");
+        check(mh.evalSessionLine(s2, "cd ~", out, isErr, cleared) && !isErr &&
+              mh.getSessionCwd(s2).as_ref() == "/data",
+              "m.s2_cd_tilde_home");
+        check(mh.evalSessionLine(s2, "cd work", out, isErr, cleared) && !isErr, "m.s2_cd_back_to_work");
+        check(mh.evalSessionLine(s2, "cat(2, [1 2], [3 4])", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("4") != keel::kInvalidIndex,
+              "m.s2_cat_matrix_concat_preserved");
+
+        // Built-in `help` integration for cmdeck `os` and `graphics` categories.
+        check(mh.evalSessionLine(s2, "h_os = help('os'); h_os", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("loaddrv") != keel::kInvalidIndex,
+              "m.s2_help_topic_os");
+        check(mh.evalSessionLine(s2, "h_gfx = help('graphics'); h_gfx", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("imagesc") != keel::kInvalidIndex,
+              "m.s2_help_topic_graphics");
+        check(mh.evalSessionLine(s2, "h_ls = help('ls'); h_ls", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("wildcards") != keel::kInvalidIndex,
+              "m.s2_help_item_ls");
+        check(mh.evalSessionLine(s2, "h_pl = help('plot'); h_pl", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("LineSpec") != keel::kInvalidIndex,
+              "m.s2_help_item_plot");
+
+        // Numerical computing, linear algebra, plotting (`plot` LineSpecs, multi-series, 2D matrix columns, `view`, `zlim`), and Workspace introspection.
+        check(mh.evalSessionLine(s2, "clear; t = linspace(0, 1, 64); w = sin(2 * pi * t); M = eye(4);", out, isErr, cleared) && !isErr,
+              "m.s2_compute_wave_and_eye");
+        mh.listSessionVariables(s2, wsVars);
+        check(wsVars.size() == 3u, "m.s2_workspace_var_count");
+        bool foundPlot1d = false;
+        bool foundPlot2d = false;
+        for (keel::usize i = 0u; i < wsVars.size(); ++i) {
+            if (wsVars[i].name.as_ref() == "w" && wsVars[i].is_plottable_1d) foundPlot1d = true;
+            if (wsVars[i].name.as_ref() == "M" && wsVars[i].is_plottable_2d) foundPlot2d = true;
+        }
+        check(foundPlot1d, "m.s2_workspace_plottable_1d");
+        check(foundPlot2d, "m.s2_workspace_plottable_2d");
+
+        auto* fh = mh.sessionFigureHost(s2);
+        check(fh != nullptr && fh->FigureCount() == 0u, "m.s2_fig_empty_before_plot");
+        check(mh.evalSessionLine(s2, "plot(t, w, '--r', t, cos(2 * pi * t), 'bo:', 'LineWidth', 2.0); title('Test Plot');",
+                                 out, isErr, cleared) && !isErr,
+              "m.s2_plot_linespec_multiseries");
+        check(fh != nullptr && fh->FigureCount() == 1u, "m.s2_fig_created");
+        check(mh.evalSessionLine(s2, "figure; plot(M); zlim([-1 2]); view(45, 25); [az, el] = view;", out, isErr, cleared) &&
+              !isErr && fh->FigureCount() == 2u,
+              "m.s2_plot_matrix_cols_and_view");
+        check(mh.evalSessionLine(s2, "az == 45 && el == 25", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_view_query_az_el");
+        check(mh.removeSessionVariable(s2, "M"), "m.s2_remove_single_var_M");
+        check(!mh.evalSessionLine(s2, "M", out, isErr, cleared) && isErr, "m.s2_removed_var_gone");
+        check(mh.evalSessionLine(s2, "numel(w) == 64", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_other_vars_preserved_after_single_delete");
+        check(mh.evalSessionLine(s2, "close all", out, isErr, cleared) && !isErr &&
+              fh->FigureCount() == 0u,
+              "m.s2_close_all_cmd");
+
+        // Tab-completion on builtins, struct fields, and command-syntax VFS paths (`cat no<Tab>`).
+        keel::Array<keel::String> cands;
+        keel::usize repS = 0u;
+        keel::usize repE = 0u;
+        mh.completeSessionInput(s2, "linsp", 5u, cands, repS, repE);
+        check(!cands.empty() && cands[0].as_ref() == "linspace", "m.s2_complete_builtin");
+
+        mh.completeSessionInput(s2, "cat no", 6u, cands, repS, repE);
+        check(!cands.empty() && cands[0].as_ref() == "note.txt", "m.s2_complete_cmd_vfs_path");
+
+        // Script execution via `runScriptFile`.
+        const keel::String scriptHost = keel::path_join(tmpDir.value().as_ref(), "data/work/demo.m");
+        keel::discard(keel::fs_write_text(scriptHost.as_ref(), "res_val = 7 * 6;\ndisp('demo-ran');\n"));
+        keel::String runMsg;
+        check(mh.runScriptFile("/data/work/demo.m", runMsg, s2) &&
+              runMsg.as_ref().find("demo-ran") != keel::kInvalidIndex,
+              "m.s2_run_script_file");
+        check(mh.evalSessionLine(s2, "res_val", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("42") != keel::kInvalidIndex,
+              "m.s2_script_var_in_session");
+
+        // Cross-platform `numkit::os` commands operating through `CmdeckVirtualFS` and `CmdeckSystemProvider`.
+        check(mh.evalSessionLine(s2, "touch touched.log", out, isErr, cleared) && !isErr,
+              "m.s2_os_touch_cmd");
+        check(mh.evalSessionLine(s2, "st = stat('note.txt'); st.isfile && st.bytes > 0", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_stat_struct");
+        check(mh.evalSessionLine(s2, "writefile('lines.txt', sprintf('alpha\\nbeta\\ngamma\\n'));", out, isErr, cleared) &&
+              !isErr, "m.s2_os_write_lines");
+        check(mh.evalSessionLine(s2, "fhead('lines.txt', 1)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("alpha") != keel::kInvalidIndex,
+              "m.s2_os_fhead");
+        check(mh.evalSessionLine(s2, "ftail('lines.txt', 1)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("gamma") != keel::kInvalidIndex,
+              "m.s2_os_ftail");
+        check(mh.evalSessionLine(s2, "gh = grep('beta', '/data/work'); gh.line == 2", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_grep");
+        check(mh.evalSessionLine(s2, "ff = findfiles('/data/work', '*.txt'); numel(ff) >= 2", out, isErr, cleared) &&
+              !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_findfiles");
+        check(mh.evalSessionLine(s2, "length(sha256sum('note.txt')) == 64 && length(crc32sum('note.txt')) == 8",
+                                 out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_checksums");
+        check(mh.evalSessionLine(s2, "du('/data/work') > 0", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_du");
+        check(mh.evalSessionLine(s2, "cpu = lscpu; cpu.logicalCores >= 1", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_lscpu");
+        check(mh.evalSessionLine(s2, "pw = powerinfo; islogical(pw.acOnline)", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_power");
+        check(mh.evalSessionLine(s2, "lspci; lsdrv; ps; disks; ifconfig;", out, isErr, cleared) && !isErr,
+              "m.s2_os_hw_proc_console_tables");
+        check(mh.evalSessionLine(s2, "mkdir -p deep/nested", out, isErr, cleared) && !isErr,
+              "m.s2_os_mkdir_p_flag");
+        check(mh.evalSessionLine(s2, "cp *.txt deep/nested", out, isErr, cleared) && !isErr &&
+              mh.evalSessionLine(s2, "isfile('deep/nested/note.txt')", out, isErr, cleared) &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_cp_glob");
+        check(mh.evalSessionLine(s2, "mv -f deep/nested/note.txt deep/nested/renamed.txt", out, isErr, cleared) &&
+              !isErr && mh.evalSessionLine(s2, "isfile('deep/nested/renamed.txt')", out, isErr, cleared) &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_mv_f_flag");
+        check(mh.evalSessionLine(s2, "rm -rf deep", out, isErr, cleared) && !isErr &&
+              mh.evalSessionLine(s2, "~isfolder('deep')", out, isErr, cleared) &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_os_rm_rf_flag");
+        check(mh.evalSessionLine(s2, "rm -rf deep_already_gone", out, isErr, cleared) && !isErr,
+              "m.s2_os_rm_rf_idempotent");
+
+        mh.closeSession(s2);
         keel::discard(keel::fs_remove_all(tmpDir.value().as_ref()));
     } else {
-        check(false, "nk.temp_dir");
+        check(false, "m.temp_dir");
+    }
+    } catch (const keel::Exception& ex) {
+        keel::println("[UNCAUGHT keel::Exception] {}", ex.what());
+        ++failed;
+    } catch (...) {
+        keel::println("[UNCAUGHT unknown exception]");
+        ++failed;
     }
 #endif
 

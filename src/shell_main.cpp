@@ -291,12 +291,11 @@ public:
         return true;
     }
 
-    bool runNkScript(keel::StringRef vfsPath, keel::String& outMsg, keel::u64& outOpenedUiAppId) override {
-        outOpenedUiAppId = 0u;
-        if (keel::fs_exists("/data/apps/nk.app")) {
-            return launchApp("/data/apps/nk.app", vfsPath, keel::path_dirname(vfsPath), outMsg);
+    bool runMScript(keel::StringRef vfsPath, keel::String& outMsg, keel::u64) override {
+        if (keel::fs_exists("/data/apps/m.app")) {
+            return launchApp("/data/apps/m.app", vfsPath, keel::path_dirname(vfsPath), outMsg);
         }
-        outMsg.assign("NumKit runtime (/data/apps/nk.app) is not installed yet on this USB image.");
+        outMsg.assign("M runtime (/data/apps/m.app) is not installed yet on this USB image.");
         return false;
     }
 
@@ -311,17 +310,17 @@ public:
         return true;
     }
 
-    bool evalNkRepl(keel::StringRef, keel::String& outText, bool& outIsError, keel::u64& outOpenedUiAppId) override {
-        outOpenedUiAppId = 0u;
+    bool evalMRepl(keel::StringRef, keel::String& outText, bool& outIsError, bool& outClearedScreen) override {
+        outClearedScreen = false;
         outIsError = true;
-        outText.assign("Ring-3 /data/apps/nk.app is not yet installed on this image. All OS tools are available in the ActivityBar.");
+        outText.assign("Ring-3 /data/apps/m.app is not yet installed on this image. All OS tools are available in the ActivityBar.");
         return false;
     }
 
-    void resetNkRepl() override {}
+    void resetMRepl() override {}
 
-    bool isNkRuntimeAvailable() const noexcept override {
-        return keel::fs_exists("/data/apps/nk.app");
+    bool isMRuntimeAvailable() const noexcept override {
+        return keel::fs_exists("/data/apps/m.app");
     }
 
     void listRunningUiApps(keel::Array<cmdeck::shell::DeckRunningUiAppInfo>& out) const override {
@@ -359,7 +358,7 @@ public:
             out.total_ram_bytes = keel::as<keel::u64>(pg->total_pages()) * 4096ULL;
             out.used_ram_bytes = keel::as<keel::u64>(pg->used_pages()) * 4096ULL;
         }
-        out.nk_available = isNkRuntimeAvailable();
+        out.m_available = isMRuntimeAvailable();
 
         const auto bn = cmdeck::query_boot_next_status();
         out.bootnext_supported = bn.supported;

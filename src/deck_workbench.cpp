@@ -16,6 +16,7 @@
 #include "guikit/surfaces/activity_bar.hpp"
 #include "guikit/surfaces/card.hpp"
 #include "guikit/surfaces/status_bar.hpp"
+#include "guikit/surfaces/toolbar.hpp"
 #include "guikit/actions/tab_bar.hpp"
 #include "keel/format.h"
 #include "keel/fs.h"
@@ -28,6 +29,8 @@ namespace {
 
 constexpr StringRef kShortcutsCfgPath = "/data/etc/shortcuts.cfg";
 constexpr StringRef kUiCfgPath = "/data/etc/ui.cfg";
+constexpr StringRef kMHistoryCfgPath = "/data/etc/m_history.cfg";
+constexpr usize kMaxPersistedReplHistory = 200u;
 constexpr u64 kSnapshotIntervalMs = 250u;
 
 [[nodiscard]] StringRef trim_ws(StringRef s) noexcept {
@@ -53,7 +56,7 @@ constexpr u64 kSnapshotIntervalMs = 250u;
 [[nodiscard]] StringRef kind_to_badge(DeckShortcutKind k) noexcept {
     switch (k) {
         case DeckShortcutKind::App:    return "APP";
-        case DeckShortcutKind::Script: return "NK";
+        case DeckShortcutKind::Script: return "M";
         case DeckShortcutKind::Driver: return "DRV";
         case DeckShortcutKind::Folder: return "DIR";
     }
@@ -87,6 +90,55 @@ void append_sanitized(String& dst, StringRef s) {
             dst.push_back(c);
         }
     }
+}
+
+[[nodiscard]] FixedString<48> sanitize_session_custom_title(StringRef raw) noexcept {
+    String tmp;
+    append_sanitized(tmp, raw);
+    const StringRef trimmed = trim_ws(tmp.as_ref());
+    FixedString<48> out{};
+    out.assign(trimmed);
+    return out;
+}
+
+void encode_history_line(String& dst, StringRef cmd) {
+    for (usize i = 0u; i < cmd.size(); ++i) {
+        const char c = cmd[i];
+        if (c == '\\') {
+            dst.append("\\\\");
+        } else if (c == '\n') {
+            dst.append("\\n");
+        } else if (c == '\r') {
+            continue;
+        } else {
+            dst.push_back(c);
+        }
+    }
+}
+
+[[nodiscard]] String decode_history_line(StringRef line) {
+    String out;
+    out.reserve(line.size());
+    for (usize i = 0u; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '\\' && i + 1u < line.size()) {
+            const char nxt = line[i + 1u];
+            if (nxt == 'n') {
+                out.push_back('\n');
+                ++i;
+                continue;
+            }
+            if (nxt == '\\') {
+                out.push_back('\\');
+                ++i;
+                continue;
+            }
+        }
+        if (c != '\r') {
+            out.push_back(c);
+        }
+    }
+    return out;
 }
 
 [[nodiscard]] StringRef pop_pipe(StringRef& rest) noexcept {
@@ -148,7 +200,7 @@ void append_sanitized(String& dst, StringRef s) {
 [[nodiscard]] StringRef classify_entry_kind(const DeckDirEntry& e) noexcept {
     if (e.is_dir) return "DIR";
     if (is_app_path(e.name.as_ref())) return "APP";
-    if (is_nk_script_path(e.name.as_ref())) return "NK";
+    if (is_m_script_path(e.name.as_ref())) return "M";
     if (is_drv_path(e.name.as_ref())) return "DRV";
     const StringRef ext = path_extension(e.name.as_ref());
     if (ext == ".efi" || ext == ".EFI") return "EFI";
@@ -337,31 +389,137 @@ void ensure_sort_column_visible(
     return join_vfs_path(baseDir, t);
 }
 
+[[nodiscard]] bool contains_icase(StringRef haystack, StringRef needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    const usize limit = haystack.size() - needle.size();
+    for (usize i = 0u; i <= limit; ++i) {
+        if (starts_with_icase(haystack.substr(i), needle)) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] StringRef ws_sort_key_to_cfg(WorkspaceSortKey k) noexcept {
+    switch (k) {
+        case WorkspaceSortKey::Type:  return "type";
+        case WorkspaceSortKey::Size:  return "size";
+        case WorkspaceSortKey::Bytes: return "bytes";
+        case WorkspaceSortKey::Name:
+        default:                      return "name";
+    }
+}
+
+[[nodiscard]] WorkspaceSortKey parse_ws_sort_key_cfg(StringRef s) noexcept {
+    if (s == "type")  return WorkspaceSortKey::Type;
+    if (s == "size")  return WorkspaceSortKey::Size;
+    if (s == "bytes") return WorkspaceSortKey::Bytes;
+    return WorkspaceSortKey::Name;
+}
+
+void clamp_ws_sort_key(
+    bool showType,
+    bool showSize,
+    bool showBytes,
+    WorkspaceSortKey& sortKey
+) noexcept {
+    if ((sortKey == WorkspaceSortKey::Type && !showType) ||
+        (sortKey == WorkspaceSortKey::Size && !showSize) ||
+        (sortKey == WorkspaceSortKey::Bytes && !showBytes)) {
+        sortKey = WorkspaceSortKey::Name;
+    }
+}
+
+void ensure_ws_sort_column_visible(
+    WorkspaceSortKey sortKey,
+    bool& showType,
+    bool& showSize,
+    bool& showBytes
+) noexcept {
+    if (sortKey == WorkspaceSortKey::Type) showType = true;
+    else if (sortKey == WorkspaceSortKey::Size) showSize = true;
+    else if (sortKey == WorkspaceSortKey::Bytes) showBytes = true;
+}
+
+[[nodiscard]] bool compare_ws_vars(
+    const DeckWorkspaceVar& a,
+    const DeckWorkspaceVar& b,
+    WorkspaceSortKey sortKey,
+    bool sortAsc
+) noexcept {
+    i32 cmp = 0;
+    switch (sortKey) {
+        case WorkspaceSortKey::Type:
+            cmp = compare_ascii_icase(a.type_text.as_ref(), b.type_text.as_ref());
+            break;
+        case WorkspaceSortKey::Size:
+            if (a.elem_count != b.elem_count) {
+                cmp = (a.elem_count < b.elem_count) ? -1 : 1;
+            }
+            break;
+        case WorkspaceSortKey::Bytes:
+            if (a.byte_size != b.byte_size) {
+                cmp = (a.byte_size < b.byte_size) ? -1 : 1;
+            }
+            break;
+        case WorkspaceSortKey::Name:
+        default:
+            break;
+    }
+    if (cmp == 0) {
+        cmp = compare_ascii_icase(a.name.as_ref(), b.name.as_ref());
+        if (cmp == 0 && a.name.as_ref() != b.name.as_ref()) {
+            cmp = (a.name.as_ref() < b.name.as_ref()) ? -1 : 1;
+        }
+    }
+    return sortAsc ? (cmp < 0) : (cmp > 0);
+}
+
+void sort_ws_vars(Array<DeckWorkspaceVar>& vars, WorkspaceSortKey sortKey, bool sortAsc) noexcept {
+    for (usize i = 1u; i < vars.size(); ++i) {
+        DeckWorkspaceVar cur = keel::move(vars[i]);
+        usize j = i;
+        while (j > 0u && compare_ws_vars(cur, vars[j - 1u], sortKey, sortAsc)) {
+            vars[j] = keel::move(vars[j - 1u]);
+            --j;
+        }
+        vars[j] = keel::move(cur);
+    }
+}
+
+[[nodiscard]] guikit::SyntaxConfig m_syntax_config() noexcept {
+    static constexpr StringRef kMBuiltins[] = {
+        // cmdeck OS & VFS builtins
+        "pwd", "cd", "ls", "dir", "cat", "type", "writefile", "mkdir", "rm", "rmdir",
+        "cp", "copyfile", "mv", "movefile", "uname", "uptime", "uptimems", "cputemp",
+        "mem", "disks", "lsusb", "lspci", "lsdrv", "loaddrv", "ps", "spawn", "run",
+        "kill", "net", "setip", "bootnext", "armbootnext", "clearbootnext", "dmesg",
+        "reboot", "boothost", "poweroff",
+        // Plotting & Figures
+        "figure", "subplot", "hold", "plot", "scatter", "bar", "stem", "stairs", "area",
+        "histogram", "hist", "imagesc", "heatmap", "contour", "contourf", "surf", "mesh",
+        "plot3", "polarplot", "pie", "title", "xlabel", "ylabel", "zlabel",
+        "xlim", "ylim", "zlim", "view", "grid", "legend", "colorbar", "colormap", "clf", "close",
+        // Workspace, Language & Numerical builtins
+        "who", "whos", "clear", "clc", "help", "which", "exist", "format",
+        "disp", "fprintf", "sprintf", "eval", "feval", "isempty", "isnan", "isinf",
+        "linspace", "logspace", "meshgrid", "zeros", "ones", "eye", "rand", "randn",
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10",
+        "sqrt", "abs", "round", "floor", "ceil", "mod", "rem", "sum", "mean", "std",
+        "min", "max", "diff", "cumsum", "reshape", "transpose", "length", "numel", "size",
+        "inv", "det", "eig", "svd", "lu", "qr", "chol", "norm", "rank", "poly", "roots",
+        "interp1", "integral", "strcmp", "strcmpi", "contains", "split", "join", "replace",
+        "num2str", "int2str", "dec2hex", "hex2dec", "pi", "inf", "nan", "eps", "ans"
+    };
+    guikit::SyntaxConfig sc = guikit::SyntaxConfig::Matlab();
+    sc.languageName = "M";
+    sc.builtins = ArrayRef<StringRef>(kMBuiltins, sizeof(kMBuiltins) / sizeof(kMBuiltins[0]));
+    return sc;
+}
+
 [[nodiscard]] Optional<guikit::SyntaxConfig> syntax_for_vfs_path(StringRef vfsPath) noexcept {
-    static constexpr StringRef kNkKeywords[] = {
-        "fn", "pub", "return", "if", "else", "for", "while", "in",
-        "break", "continue", "struct", "enum", "match", "box", "true", "false", "none"
-    };
-    static constexpr StringRef kNkTypes[] = {
-        "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-        "f32", "f64", "bool", "str", "mat", "list", "map", "opt", "res"
-    };
-    static constexpr StringRef kNkBuiltins[] = {
-        "use", "print", "fmt", "sin", "cos", "tan", "sqrt", "abs", "pi"
-    };
     const StringRef ext = path_extension(vfsPath);
-    if (ext == ".nk") {
-        guikit::SyntaxConfig sc{};
-        sc.enabled = true;
-        sc.languageName = "NumKit";
-        sc.keywords = ArrayRef<StringRef>(kNkKeywords, sizeof(kNkKeywords) / sizeof(kNkKeywords[0]));
-        sc.types = ArrayRef<StringRef>(kNkTypes, sizeof(kNkTypes) / sizeof(kNkTypes[0]));
-        sc.builtins = ArrayRef<StringRef>(kNkBuiltins, sizeof(kNkBuiltins) / sizeof(kNkBuiltins[0]));
-        sc.lineComment = "//";
-        sc.blockCommentStart = "/*";
-        sc.blockCommentEnd = "*/";
-        sc.preprocessorPrefix = '\0';
-        return sc;
+    if (ext == ".m" || ext == ".M") {
+        return m_syntax_config();
     }
     if (ext == ".json") {
         return guikit::SyntaxConfig::Json();
@@ -391,7 +549,7 @@ constexpr StringRef kDefaultCommanderBookmarks[] = {
     "/data/apps",
     "/data/scripts",
     "/data/drivers",
-    "/data/numkit/packages",
+    "/data/m/packages",
     "/data/etc",
     "/data/logs",
     "/boot",
@@ -414,15 +572,15 @@ void BuildDefaultShortcuts(Array<DeckShortcut>& out) {
 
     s = {};
     s.kind = DeckShortcutKind::Script;
-    s.title.assign("Spectrum Monitor (.nk)");
-    s.target.assign("/data/scripts/spectrum.nk");
+    s.title.assign("Signal & Surface Demo (.m)");
+    s.target.assign("/data/scripts/signals.m");
     s.cwd.assign("/data/scripts");
     out.push_back(s);
 
     s = {};
     s.kind = DeckShortcutKind::Script;
-    s.title.assign("Welcome Script (.nk)");
-    s.target.assign("/data/scripts/welcome.nk");
+    s.title.assign("Welcome Script (.m)");
+    s.target.assign("/data/scripts/welcome.m");
     s.cwd.assign("/data/scripts");
     out.push_back(s);
 
@@ -434,8 +592,8 @@ void BuildDefaultShortcuts(Array<DeckShortcut>& out) {
 
     s = {};
     s.kind = DeckShortcutKind::Folder;
-    s.title.assign("NumKit Packages");
-    s.target.assign("/data/numkit/packages");
+    s.title.assign("M Packages");
+    s.target.assign("/data/m/packages");
     out.push_back(s);
 
     s = {};
@@ -599,8 +757,8 @@ DeckWorkbench::DeckWorkbench(IDeckSystemBackend& backend)
     m_panes[1].path.assign("/boot");
     m_panes[1].pathInput.assign("/boot");
     RecordPaneHistory(1u, "/boot");
-    m_consoleBuf.AppendInfo("cmdeck Terminal (nk>) — single language for scripts, math, and OS automation.");
-    m_consoleBuf.AppendMuted("Try: os = use(\"os\"); os.uname()   or   x = 21; x * 2");
+    keel::discard(CreateTerminalSession("/data"));
+    EnsureDefaultTerminalLayout();
 }
 
 void DeckWorkbench::SetStatus(StringRef msg, bool isError) {
@@ -787,10 +945,58 @@ void DeckWorkbench::EnsureConfigsLoaded(guikit::MainWindow* win) {
             SaveShortcuts();
         }
     }
+    if (!m_replHistoryLoaded) {
+        m_replHistoryLoaded = true;
+        String histText;
+        if (m_backend.readTextConfig(kMHistoryCfgPath, histText).is_ok() && !histText.empty()) {
+            m_replHistory.clear();
+            StringRef hRest = histText.as_ref();
+            while (!hRest.empty()) {
+                const usize nl = hRest.find('\n');
+                StringRef rawLine = (nl == kInvalidIndex) ? hRest : hRest.substr(0u, nl);
+                hRest = (nl == kInvalidIndex) ? StringRef{} : hRest.substr(nl + 1u);
+                if (!rawLine.empty() && rawLine.back() == '\r') {
+                    rawLine.remove_suffix(1u);
+                }
+                if (trim_ws(rawLine).empty()) continue;
+                String decoded = decode_history_line(rawLine);
+                if (trim_ws(decoded.as_ref()).empty()) continue;
+                if (!m_replHistory.empty() && m_replHistory.back().as_ref() == decoded.as_ref()) {
+                    continue;
+                }
+                m_replHistory.push_back(keel::move(decoded));
+            }
+            if (m_replHistory.size() > kMaxPersistedReplHistory) {
+                const usize drop = m_replHistory.size() - kMaxPersistedReplHistory;
+                for (usize i = 0u; i < kMaxPersistedReplHistory; ++i) {
+                    m_replHistory[i] = keel::move(m_replHistory[i + drop]);
+                }
+                while (m_replHistory.size() > kMaxPersistedReplHistory) {
+                    m_replHistory.pop_back();
+                }
+            }
+            for (usize s = 0u; s < m_termSessions.size(); ++s) {
+                m_termSessions[s]->consoleBuf.ClearHistory();
+                for (usize h = 0u; h < m_replHistory.size(); ++h) {
+                    m_termSessions[s]->consoleBuf.PushHistory(m_replHistory[h].as_ref());
+                }
+            }
+        }
+    }
     if (!m_uiConfigLoaded) {
         m_uiConfigLoaded = true;
         String text;
         if (m_backend.readTextConfig(kUiCfgPath, text).is_ok()) {
+            struct SavedTermSessionSpec {
+                u32 ordinal = 1u;
+                bool wordWrap = true;
+                u8 filterMode = 0u;
+                String cwd{"/data"};
+                FixedString<48> customTitle{};
+            };
+            Array<SavedTermSessionSpec> savedSessions;
+            m_loadedActiveTermOrdinal = 0u;
+
             StringRef rest = text.as_ref();
             while (!rest.empty()) {
                 const usize nl = rest.find('\n');
@@ -823,10 +1029,77 @@ void DeckWorkbench::EnsureConfigsLoaded(guikit::MainWindow* win) {
                     else if (kv.starts_with("sort=")) pn.sortKey = parse_sort_key_cfg(trim_ws(kv.substr(5u)));
                     else if (kv.starts_with("asc=")) pn.sortAsc = (trim_ws(kv.substr(4u)) != "0");
                     clamp_hidden_sort_key(pn.showDateModified, pn.showType, pn.showSize, pn.sortKey);
+                } else if (line.starts_with("ws_")) {
+                    const StringRef kv = line.substr(3u);
+                    if (kv.starts_with("val=")) m_wsShowValue = (trim_ws(kv.substr(4u)) != "0");
+                    else if (kv.starts_with("type=")) m_wsShowType = (trim_ws(kv.substr(5u)) != "0");
+                    else if (kv.starts_with("size=")) m_wsShowSize = (trim_ws(kv.substr(5u)) == "1");
+                    else if (kv.starts_with("bytes=")) m_wsShowBytes = (trim_ws(kv.substr(6u)) == "1");
+                    else if (kv.starts_with("sort=")) m_wsSortKey = parse_ws_sort_key_cfg(trim_ws(kv.substr(5u)));
+                    else if (kv.starts_with("asc=")) m_wsSortAsc = (trim_ws(kv.substr(4u)) != "0");
+                    clamp_ws_sort_key(m_wsShowType, m_wsShowSize, m_wsShowBytes, m_wsSortKey);
+                } else if (line.starts_with("term_sess=")) {
+                    StringRef spec = line.substr(10u);
+                    const StringRef ordTok = trim_ws(pop_pipe(spec));
+                    const StringRef wrapTok = trim_ws(pop_pipe(spec));
+                    const StringRef filtTok = trim_ws(pop_pipe(spec));
+                    const StringRef cwdTok = trim_ws(pop_pipe(spec));
+                    const StringRef titleTok = trim_ws(spec);
+                    auto ordRes = parse_u64(ordTok, 10);
+                    if (ordRes.is_ok() && ordRes.value() >= 1u && ordRes.value() <= 999u) {
+                        const u32 ord = as<u32>(ordRes.value());
+                        bool dup = false;
+                        for (usize k = 0u; k < savedSessions.size(); ++k) {
+                            if (savedSessions[k].ordinal == ord) { dup = true; break; }
+                        }
+                        if (!dup && savedSessions.size() < 32u) {
+                            SavedTermSessionSpec ss{};
+                            ss.ordinal = ord;
+                            ss.wordWrap = (wrapTok != "0");
+                            if (auto fr = parse_u64(filtTok, 10); fr.is_ok() && fr.value() <= 2u) {
+                                ss.filterMode = as<u8>(fr.value());
+                            }
+                            ss.cwd = normalize_vfs_input("/data", cwdTok.empty() ? StringRef("/data") : cwdTok);
+                            ss.customTitle = sanitize_session_custom_title(titleTok);
+                            savedSessions.push_back(keel::move(ss));
+                        }
+                    }
+                } else if (line.starts_with("term_active=")) {
+                    if (auto ar = parse_u64(trim_ws(line.substr(12u)), 10); ar.is_ok() && ar.value() >= 1u) {
+                        m_loadedActiveTermOrdinal = as<u32>(ar.value());
+                    }
+                } else if (line.starts_with("term_dock=")) {
+                    m_loadedTermDockLayout = String::from(trim_ws(line.substr(10u)));
                 }
             }
             RebuildCommanderPaneView(0u);
             RebuildCommanderPaneView(1u);
+
+            if (!savedSessions.empty()) {
+                if (!m_termSessions.empty() && m_termSessions[0]->backendId == 1u) {
+                    for (usize i = 1u; i < m_termSessions.size(); ++i) {
+                        m_backend.closeMSession(m_termSessions[i]->backendId);
+                    }
+                    m_primaryBackendSessionUsed = false;
+                } else {
+                    for (usize i = 0u; i < m_termSessions.size(); ++i) {
+                        m_backend.closeMSession(m_termSessions[i]->backendId);
+                    }
+                }
+                m_termSessions.clear();
+                m_terminalDockSeeded = false;
+                for (usize i = 0u; i < savedSessions.size(); ++i) {
+                    const auto& ss = savedSessions[i];
+                    keel::discard(CreateTerminalSessionInternal(
+                        ss.cwd.as_ref(), ss.ordinal, ss.wordWrap, ss.filterMode, ss.customTitle.as_ref(), false));
+                }
+            }
+            if (!m_loadedTermDockLayout.empty() || !savedSessions.empty()) {
+                m_terminalDockSeeded = false;
+                EnsureDefaultTerminalLayout();
+            }
+            m_wsDirty = true;
+            RebuildWorkspaceVarsView();
         } else if (win) {
             for (usize i = 0u; i < guikit::kThemePresetCount; ++i) {
                 if (from_underlying<guikit::ThemePreset>(i) == win->GetShellThemePreset()) {
@@ -867,10 +1140,93 @@ void DeckWorkbench::SaveUiConfig(guikit::MainWindow* win) {
             p, pn.sortAsc ? 1 : 0
         ));
     }
+    cfg.append(format_buf(
+        buf,
+        "ws_val={}\nws_type={}\nws_size={}\nws_bytes={}\nws_sort={}\nws_asc={}\n",
+        m_wsShowValue ? 1 : 0,
+        m_wsShowType ? 1 : 0,
+        m_wsShowSize ? 1 : 0,
+        m_wsShowBytes ? 1 : 0,
+        ws_sort_key_to_cfg(m_wsSortKey),
+        m_wsSortAsc ? 1 : 0
+    ));
+    for (usize i = 0u; i < m_termSessions.size(); ++i) {
+        const auto& ts = *m_termSessions[i];
+        cfg.append(format_buf(
+            buf,
+            "term_sess={}|{}|{}|",
+            ts.ordinal,
+            ts.wordWrap ? 1 : 0,
+            as<u32>(ts.filterMode)
+        ));
+        append_sanitized(cfg, ts.cwd.as_ref());
+        if (!ts.customTitle.empty()) {
+            cfg.push_back('|');
+            append_sanitized(cfg, ts.customTitle.as_ref());
+        }
+        cfg.push_back('\n');
+    }
+    if (!m_termSessions.empty()) {
+        const usize actIdx = ActiveTerminalSessionIndex();
+        m_lastSavedActiveTermOrdinal = m_termSessions[actIdx]->ordinal;
+        cfg.append(format_buf(buf, "term_active={}\n", m_lastSavedActiveTermOrdinal));
+    }
+    if (!m_terminalDock.IsEmpty()) {
+        const String dockStr = m_terminalDock.SaveLayout();
+        if (!dockStr.empty()) {
+            cfg.append("term_dock=");
+            cfg.append(dockStr.as_ref());
+            cfg.push_back('\n');
+            m_lastSavedTermDockRev = m_terminalDock.PersistentRevision();
+        }
+    }
     keel::discard(m_backend.writeTextConfig(kUiCfgPath, cfg.as_ref()));
     if (win) {
         win->SetShellThemePreset(from_underlying<guikit::ThemePreset>(pi));
         win->SetShellScaleIndex(clamp<usize>(as<usize>(m_uiScaleIdx), 0u, guikit::MainWindow::kScaleLabels.size() - 1u));
+    }
+}
+
+void DeckWorkbench::SaveReplHistory() {
+    if (!m_snap.data_mounted) return;
+    String out;
+    for (usize i = 0u; i < m_replHistory.size(); ++i) {
+        encode_history_line(out, m_replHistory[i].as_ref());
+        out.push_back('\n');
+    }
+    keel::discard(m_backend.writeTextConfig(kMHistoryCfgPath, out.as_ref()));
+}
+
+void DeckWorkbench::PushReplHistory(StringRef cmd) {
+    const StringRef trimmed = trim_ws(cmd);
+    if (trimmed.empty()) return;
+    if (m_replHistory.empty() || m_replHistory.back().as_ref() != trimmed) {
+        if (m_replHistory.size() >= kMaxPersistedReplHistory) {
+            const usize drop = (m_replHistory.size() - kMaxPersistedReplHistory) + 1u;
+            for (usize i = 0u; i + drop < m_replHistory.size(); ++i) {
+                m_replHistory[i] = keel::move(m_replHistory[i + drop]);
+            }
+            while (m_replHistory.size() >= kMaxPersistedReplHistory) {
+                m_replHistory.pop_back();
+            }
+        }
+        m_replHistory.push_back(String::from(trimmed));
+    }
+    for (usize s = 0u; s < m_termSessions.size(); ++s) {
+        m_termSessions[s]->consoleBuf.PushHistory(trimmed);
+    }
+    if (m_uiConfigLoaded) {
+        SaveReplHistory();
+    }
+}
+
+void DeckWorkbench::ClearReplHistory() {
+    m_replHistory.clear();
+    for (usize s = 0u; s < m_termSessions.size(); ++s) {
+        m_termSessions[s]->consoleBuf.ClearHistory();
+    }
+    if (m_uiConfigLoaded) {
+        SaveReplHistory();
     }
 }
 
@@ -1049,19 +1405,40 @@ u64 DeckWorkbench::FindRunningUiAppBySource(StringRef vfsPath) const noexcept {
     return 0u;
 }
 
-bool DeckWorkbench::RunOrFocusNkScript(StringRef vfsPath, String& outMsg, u64& outAppId) {
-    SyncRunningAppsList();
-    const u64 existingId = FindRunningUiAppBySource(vfsPath);
-    if (existingId != 0u) {
-        outAppId = existingId;
-        char buf[160]{};
-        outMsg.assign(format_buf(buf, "Focused running {}", path_basename(vfsPath)));
-        OpenUiAppSlot(existingId);
-        return true;
+bool DeckWorkbench::RunMScript(StringRef vfsPath, String& outMsg) {
+    EnsureDefaultTerminalLayout();
+    const usize actIdx = ActiveTerminalSessionIndex();
+    auto& sess = *m_termSessions[actIdx];
+
+    guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId);
+    const usize prevFigCount = fh ? fh->FigureCount() : 0u;
+    const u64 prevSceneGen = fh ? fh->SceneGeneration() : 0u;
+
+    const String echoCmd = format("run('{}')", vfsPath);
+    sess.consoleBuf.AppendCommand("m> ", echoCmd.as_ref(), guikit::UiVariant::Primary, {}, "..> ");
+
+    const bool ok = m_backend.runMScript(vfsPath, outMsg, sess.backendId);
+    if (!outMsg.empty()) {
+        if (ok) sess.consoleBuf.AppendOutput(outMsg.as_ref());
+        else sess.consoleBuf.AppendError(outMsg.as_ref());
     }
-    const bool ok = m_backend.runNkScript(vfsPath, outMsg, outAppId);
-    if (ok && outAppId != 0u) {
-        OpenUiAppSlot(outAppId);
+    sess.consoleBuf.ScrollToBottom();
+    SyncTerminalSessionCwd(sess);
+
+    bool plottedNewScene = false;
+    if (fh != nullptr) {
+        const usize newFigCount = fh->FigureCount();
+        plottedNewScene = (newFigCount > prevFigCount) ||
+                          (newFigCount > 0u && fh->SceneGeneration() != prevSceneGen);
+        if (plottedNewScene && m_terminalDock.IsPanelCollapsed("term_figures")) {
+            keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
+        }
+        sess.lastFigureCount = newFigCount;
+    }
+    m_wsDirty = true;
+    RefreshWorkspaceVars(sess.backendId, true);
+    if (ok && plottedNewScene) {
+        SetSection(DeckSection::Terminal);
     }
     return ok;
 }
@@ -1090,8 +1467,8 @@ bool DeckWorkbench::OpenCommanderEditor(StringRef vfsPath, bool allowCreateNew) 
     if (e.is_err()) {
         if (allowCreateNew) {
             content.clear();
-            if (is_nk_script_path(vfsPath)) {
-                content.assign("// NumKit script\nos = use(\"os\");\nprint(os.uname());\n");
+            if (is_m_script_path(vfsPath)) {
+                content.assign("% cmdeck M script\ndisp(uname);\n");
             }
         } else {
             char buf[160]{};
@@ -1231,9 +1608,8 @@ void DeckWorkbench::ActivateCommanderRow(usize paneIdx, usize tableRowIdx) {
         m_forceSnapshot = true;
         return;
     }
-    if (is_nk_script_path(entry.name.as_ref())) {
-        u64 appId = 0u;
-        const bool ok = RunOrFocusNkScript(full.as_ref(), msg, appId);
+    if (is_m_script_path(entry.name.as_ref())) {
+        const bool ok = RunMScript(full.as_ref(), msg);
         SetStatus(msg.as_ref(), !ok);
         m_lastLaunchTitle.assign(entry.name.as_ref());
         m_lastLaunchOutput.assign(msg.as_ref());
@@ -1263,7 +1639,7 @@ void DeckWorkbench::PinCommanderSelection() {
     sc.target.assign(full.as_ref());
     if (entry->is_dir) {
         sc.kind = DeckShortcutKind::Folder;
-    } else if (is_nk_script_path(entry->name.as_ref())) {
+    } else if (is_m_script_path(entry->name.as_ref())) {
         sc.kind = DeckShortcutKind::Script;
         sc.cwd.assign(pane.path.as_ref());
     } else if (is_drv_path(entry->name.as_ref())) {
@@ -1303,7 +1679,7 @@ void DeckWorkbench::TriggerCommanderEdit() {
 }
 
 void DeckWorkbench::TriggerCommanderNewFile() {
-    m_newFileNameInput.assign("script.nk");
+    m_newFileNameInput.assign("script.m");
     m_newFileModalOpen = true;
 }
 
@@ -1379,11 +1755,10 @@ void DeckWorkbench::LaunchShortcutAt(usize idx) {
     }
     String msg;
     bool ok = false;
-    u64 openedAppId = 0u;
     if (s.kind == DeckShortcutKind::App) {
         ok = m_backend.launchApp(s.target.as_ref(), s.args.as_ref(), s.cwd.as_ref(), msg);
     } else if (s.kind == DeckShortcutKind::Script) {
-        ok = RunOrFocusNkScript(s.target.as_ref(), msg, openedAppId);
+        ok = RunMScript(s.target.as_ref(), msg);
     } else {
         ok = m_backend.loadDriver(s.target.as_ref(), msg);
     }
@@ -1394,42 +1769,438 @@ void DeckWorkbench::LaunchShortcutAt(usize idx) {
     m_forceSnapshot = true;
 }
 
-void DeckWorkbench::SubmitTerminalLine(StringRef line) {
-    const StringRef trimmed = trim_ws(line);
-    if (trimmed.empty() && m_consolePendingInput.empty()) return;
-    const bool isCont = !m_consolePendingInput.empty();
-    m_consoleBuf.AppendCommand(isCont ? "...> " : "nk> ", line);
-    if (!trimmed.empty()) m_consoleBuf.PushHistory(trimmed);
-    if (isCont) m_consolePendingInput.push_back('\n');
-    m_consolePendingInput.append(line);
-    if (m_backend.isNkReplIncomplete(m_consolePendingInput.as_ref())) {
-        m_consoleBuf.ScrollToBottom();
+void DeckWorkbench::EnsureDefaultTerminalLayout() {
+    if (m_termSessions.empty()) {
+        keel::discard(CreateTerminalSessionInternal("/data", 0u, true, 0u, {}, false));
+    }
+    if (m_terminalDockSeeded && !m_terminalDock.IsEmpty()) {
         return;
     }
-    const String fullCmd = keel::move(m_consolePendingInput);
-    m_consolePendingInput.clear();
-    String outText;
-    bool isErr = false;
-    u64 openedAppId = 0u;
-    const bool ok = m_backend.evalNkRepl(fullCmd.as_ref(), outText, isErr, openedAppId);
-    if (!outText.empty()) {
-        if (isErr || !ok) {
-            m_consoleBuf.AppendError(outText.as_ref());
-        } else {
-            m_consoleBuf.AppendOutput(outText.as_ref());
+    m_terminalDockSeeded = true;
+
+    const StringRef firstId = m_termSessions[0]->panelId.as_ref();
+    auto isKnownLivePanel = [this](StringRef pid) noexcept -> bool {
+        if (pid == "term_workspace" || pid == "term_figures") return true;
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->panelId.as_ref() == pid) return true;
+        }
+        return false;
+    };
+
+    bool loadedOk = false;
+    bool prunedStaleOnLoad = false;
+    if (!m_loadedTermDockLayout.empty()) {
+        m_terminalDock.Clear();
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            m_terminalDock.SetPanelGroup(m_termSessions[i]->panelId.as_ref(), "term_sessions");
+        }
+        m_terminalDock.SetPanelDefaultDock("term_workspace", guikit::DockSide::Left, {}, 0.23f, "term_sessions");
+        m_terminalDock.SetPanelDefaultDock("term_figures", guikit::DockSide::Right, {}, 0.28f, "term_sessions");
+
+        if (m_terminalDock.LoadLayout(m_loadedTermDockLayout.as_ref()) &&
+            m_terminalDock.HasDockedPanel("term_workspace") &&
+            m_terminalDock.HasDockedPanel("term_figures")) {
+            // Bind any serialized `term_sess_*` leaves to `"term_sessions"` BEFORE docking missing live sessions
+            // and pruning stale IDs so split ratios and center anchor placement survive cleanly.
+            Array<FixedString<64>> staleIds;
+            const auto nodes = m_terminalDock.Nodes();
+            for (usize ni = 0u; ni < nodes.size(); ++ni) {
+                if (nodes[ni].kind != guikit::DockNodeKind::Tabs || nodes[ni].placeholder) continue;
+                for (usize pi = 0u; pi < nodes[ni].panelIds.size(); ++pi) {
+                    const StringRef pid = nodes[ni].panelIds[pi].as_ref();
+                    if (pid.starts_with("term_sess_")) {
+                        m_terminalDock.SetPanelGroup(pid, "term_sessions");
+                    }
+                    if (!isKnownLivePanel(pid)) {
+                        staleIds.push_back(nodes[ni].panelIds[pi]);
+                    }
+                }
+            }
+            const auto floats = m_terminalDock.FloatingCards();
+            for (usize fi = 0u; fi < floats.size(); ++fi) {
+                const StringRef pid = floats[fi].panelId.as_ref();
+                if (!isKnownLivePanel(pid)) {
+                    staleIds.push_back(floats[fi].panelId);
+                }
+            }
+
+            for (usize i = 0u; i < m_termSessions.size(); ++i) {
+                const StringRef pid = m_termSessions[i]->panelId.as_ref();
+                m_terminalDock.SetPanelGroup(pid, "term_sessions");
+                if (!m_terminalDock.HasPanel(pid)) {
+                    keel::discard(m_terminalDock.DockPanelInGroup(
+                        pid, "term_sessions", guikit::DockSide::Center, firstId));
+                }
+            }
+            for (usize i = 0u; i < staleIds.size(); ++i) {
+                if (m_terminalDock.RemovePanel(staleIds[i].as_ref())) {
+                    prunedStaleOnLoad = true;
+                }
+            }
+
+            bool anySessionDocked = false;
+            for (usize i = 0u; i < m_termSessions.size(); ++i) {
+                if (m_terminalDock.HasDockedPanel(m_termSessions[i]->panelId.as_ref())) {
+                    anySessionDocked = true;
+                    break;
+                }
+            }
+            if (anySessionDocked &&
+                m_terminalDock.HasDockedPanel("term_workspace") &&
+                m_terminalDock.HasDockedPanel("term_figures")) {
+                loadedOk = true;
+            }
         }
     }
-    m_consoleBuf.ScrollToBottom();
-    m_forceSnapshot = true;
-    if (openedAppId != 0u) {
-        OpenUiAppSlot(openedAppId);
+
+    if (!loadedOk) {
+        m_terminalDock.Clear();
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            m_terminalDock.SetPanelGroup(m_termSessions[i]->panelId.as_ref(), "term_sessions");
+        }
+        m_terminalDock.SetPanelDefaultDock("term_workspace", guikit::DockSide::Left, {}, 0.23f, "term_sessions");
+        m_terminalDock.SetPanelDefaultDock("term_figures", guikit::DockSide::Right, {}, 0.28f, "term_sessions");
+        keel::discard(m_terminalDock.DockPanel(firstId, guikit::DockSide::Center));
+        for (usize i = 1u; i < m_termSessions.size(); ++i) {
+            keel::discard(m_terminalDock.DockPanelInGroup(
+                m_termSessions[i]->panelId.as_ref(), "term_sessions", guikit::DockSide::Center, firstId));
+        }
+        keel::discard(m_terminalDock.DockPanelToRoot("term_figures", guikit::DockSide::Right, 0.28f));
+        keel::discard(m_terminalDock.DockPanelToRoot("term_workspace", guikit::DockSide::Left, 0.23f));
+        keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", true));
+        keel::discard(m_terminalDock.SetActivePanel(firstId));
+    } else if (m_loadedActiveTermOrdinal > 0u) {
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->ordinal == m_loadedActiveTermOrdinal) {
+                m_activeTermSessIdx = i;
+                keel::discard(m_terminalDock.SetActivePanel(m_termSessions[i]->panelId.as_ref()));
+                break;
+            }
+        }
+        m_loadedActiveTermOrdinal = 0u;
+    }
+
+    m_lastSavedTermDockRev = m_terminalDock.PersistentRevision();
+    if (!m_termSessions.empty()) {
+        m_lastSavedActiveTermOrdinal = m_termSessions[ActiveTerminalSessionIndex()]->ordinal;
+    }
+    if (prunedStaleOnLoad && m_uiConfigLoaded) {
+        SaveUiConfig();
     }
 }
 
+void DeckWorkbench::RecordTerminalCwdHistory(TerminalSession& sess, StringRef path) {
+    if (path.empty()) return;
+    for (usize i = 0u; i < sess.cwdHistory.size(); ++i) {
+        if (sess.cwdHistory[i].as_ref() == path) {
+            sess.cwdHistory.erase(i);
+            break;
+        }
+    }
+    FixedString<192> item{};
+    item.assign(path);
+    if (sess.cwdHistory.size() < kMaxPaneHistoryEntries) {
+        sess.cwdHistory.push_back(item);
+    }
+    for (usize i = sess.cwdHistory.size() - 1u; i > 0u; --i) {
+        sess.cwdHistory[i] = sess.cwdHistory[i - 1u];
+    }
+    sess.cwdHistory[0] = item;
+}
+
+void DeckWorkbench::SyncTerminalSessionCwd(TerminalSession& sess) {
+    const String backendCwd = m_backend.getMSessionCwd(sess.backendId);
+    if (!backendCwd.empty() && sess.cwd.as_ref() != backendCwd.as_ref()) {
+        sess.cwd.assign(backendCwd.as_ref());
+        if (!sess.isEditingCwd) {
+            sess.cwdInput.assign(backendCwd.as_ref());
+        }
+        RecordTerminalCwdHistory(sess, backendCwd.as_ref());
+        if (m_uiConfigLoaded) {
+            SaveUiConfig();
+        }
+    }
+}
+
+u32 DeckWorkbench::AllocateTerminalOrdinal() const noexcept {
+    u32 candidate = 1u;
+    for (;;) {
+        bool used = false;
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->ordinal == candidate) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) return candidate;
+        ++candidate;
+    }
+}
+
+u64 DeckWorkbench::CreateTerminalSessionInternal(StringRef initialCwd,
+                                                 u32 requestedOrdinal,
+                                                 bool wordWrap,
+                                                 u8 filterMode,
+                                                 StringRef customTitle,
+                                                 bool persistCfg) {
+    const String normCwd = normalize_vfs_input("/data", initialCwd);
+    FixedString<32> anchorPanelId{};
+    if (!m_termSessions.empty()) {
+        const usize curActIdx = ActiveTerminalSessionIndex();
+        anchorPanelId = m_termSessions[curActIdx]->panelId;
+    }
+
+    u32 ord = requestedOrdinal;
+    if (ord == 0u) {
+        ord = AllocateTerminalOrdinal();
+    } else {
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->ordinal == ord) {
+                ord = AllocateTerminalOrdinal();
+                break;
+            }
+        }
+    }
+
+    u64 backendId = 1u;
+    if (!m_primaryBackendSessionUsed) {
+        m_primaryBackendSessionUsed = true;
+        backendId = 1u;
+        m_backend.resetMSession(backendId);
+        m_backend.setMSessionCwd(backendId, normCwd.as_ref());
+    } else {
+        backendId = m_backend.createMSession(normCwd.as_ref());
+    }
+
+    auto sess = keel::make_unique<TerminalSession>();
+    sess->backendId = backendId;
+    sess->ordinal = ord;
+    sess->wordWrap = wordWrap;
+    sess->filterMode = (filterMode <= 2u) ? filterMode : 0u;
+    sess->customTitle = sanitize_session_custom_title(customTitle);
+    char idBuf[32]{};
+    char titleBuf[48]{};
+    sess->panelId.assign(format_buf(idBuf, "term_sess_{}", ord));
+    if (!sess->customTitle.empty()) {
+        sess->title = sess->customTitle;
+    } else {
+        sess->title.assign(format_buf(titleBuf, "Session {}", ord));
+    }
+    sess->cwd.assign(normCwd.as_ref());
+    sess->cwdInput.assign(normCwd.as_ref());
+    RecordTerminalCwdHistory(*sess, normCwd.as_ref());
+    for (usize h = 0u; h < m_replHistory.size(); ++h) {
+        sess->consoleBuf.PushHistory(m_replHistory[h].as_ref());
+    }
+
+    sess->consoleBuf.AppendInfo("cmdeck Terminal (m>) — unified OS & numerical command shell.");
+    sess->consoleBuf.AppendMuted("Try: ls  ·  cd /data/scripts  ·  mem  ·  t = linspace(0, 1, 200); plot(t, sin(2*pi*3*t), '3 Hz')");
+
+    const FixedString<32> pid = sess->panelId;
+    m_termSessions.push_back(keel::move(sess));
+    m_activeTermSessIdx = m_termSessions.size() - 1u;
+    m_wsDirty = true;
+
+    if (m_terminalDockSeeded && !m_terminalDock.IsEmpty()) {
+        m_terminalDock.SetPanelGroup(pid.as_ref(), "term_sessions");
+        const StringRef anchor = !anchorPanelId.empty()
+            ? anchorPanelId.as_ref()
+            : m_termSessions[0]->panelId.as_ref();
+        keel::discard(m_terminalDock.DockPanelInGroup(pid.as_ref(), "term_sessions", guikit::DockSide::Center, anchor));
+        keel::discard(m_terminalDock.SetActivePanel(pid.as_ref()));
+    }
+    if (persistCfg && m_uiConfigLoaded) {
+        SaveUiConfig();
+    }
+    return backendId;
+}
+
+u64 DeckWorkbench::CreateTerminalSession(StringRef initialCwd) {
+    return CreateTerminalSessionInternal(initialCwd, 0u, true, 0u, {}, true);
+}
+
+void DeckWorkbench::CloseTerminalSession(usize idx) {
+    if (idx >= m_termSessions.size() || m_termSessions.size() <= 1u) return;
+    const u64 backendId = m_termSessions[idx]->backendId;
+    const FixedString<32> panelId = m_termSessions[idx]->panelId;
+    m_backend.closeMSession(backendId);
+    keel::discard(m_terminalDock.RemovePanel(panelId.as_ref()));
+    m_termSessions.erase(idx);
+    if (m_activeTermSessIdx >= m_termSessions.size()) {
+        m_activeTermSessIdx = m_termSessions.size() - 1u;
+    }
+    keel::discard(m_terminalDock.SetActivePanel(m_termSessions[m_activeTermSessIdx]->panelId.as_ref()));
+    m_wsDirty = true;
+    if (m_uiConfigLoaded) {
+        SaveUiConfig();
+    }
+}
+
+u32 DeckWorkbench::TerminalSessionOrdinal(usize idx) const noexcept {
+    return (idx < m_termSessions.size()) ? m_termSessions[idx]->ordinal : 0u;
+}
+
+StringRef DeckWorkbench::TerminalSessionCwd(usize idx) const noexcept {
+    return (idx < m_termSessions.size()) ? m_termSessions[idx]->cwd.as_ref() : StringRef{};
+}
+
+StringRef DeckWorkbench::TerminalSessionTitle(usize idx) const noexcept {
+    return (idx < m_termSessions.size()) ? m_termSessions[idx]->title.as_ref() : StringRef{};
+}
+
+StringRef DeckWorkbench::TerminalSessionCustomTitle(usize idx) const noexcept {
+    return (idx < m_termSessions.size()) ? m_termSessions[idx]->customTitle.as_ref() : StringRef{};
+}
+
+void DeckWorkbench::SetTerminalSessionTitle(usize idx, StringRef customTitle) {
+    if (idx >= m_termSessions.size()) return;
+    auto& sess = *m_termSessions[idx];
+    sess.customTitle = sanitize_session_custom_title(customTitle);
+    if (!sess.customTitle.empty()) {
+        sess.title = sess.customTitle;
+    } else {
+        char tb[48]{};
+        sess.title.assign(format_buf(tb, "Session {}", sess.ordinal));
+    }
+    if (m_uiConfigLoaded) {
+        SaveUiConfig();
+    }
+}
+
+void DeckWorkbench::SetActiveTerminalSession(usize idx) {
+    if (idx >= m_termSessions.size()) return;
+    m_activeTermSessIdx = idx;
+    EnsureDefaultTerminalLayout();
+    keel::discard(m_terminalDock.SetActivePanel(m_termSessions[idx]->panelId.as_ref()));
+    m_wsDirty = true;
+    if (m_uiConfigLoaded) {
+        SaveUiConfig();
+    }
+}
+
+usize DeckWorkbench::ActiveTerminalSessionIndex() const noexcept {
+    if (m_termSessions.empty()) return 0u;
+    const StringRef activeId = m_terminalDock.ActivePanelInGroup("term_sessions");
+    if (!activeId.empty()) {
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->panelId.as_ref() == activeId) return i;
+        }
+    }
+    return (m_activeTermSessIdx < m_termSessions.size()) ? m_activeTermSessIdx : 0u;
+}
+
+void DeckWorkbench::RefreshWorkspaceVars(u64 sessionId, bool force) {
+    if (!force && !m_wsDirty && m_wsSyncedSessionId == sessionId) {
+        return;
+    }
+    m_wsSyncedSessionId = sessionId;
+    m_wsDirty = false;
+    m_backend.listMSessionVars(sessionId, m_wsRawVars);
+    RebuildWorkspaceVarsView();
+}
+
+void DeckWorkbench::RebuildWorkspaceVarsView() {
+    FixedString<96> keepName{};
+    if (m_wsTableState.selectedRow >= 0 && as<usize>(m_wsTableState.selectedRow) < m_wsVars.size()) {
+        keepName = m_wsVars[as<usize>(m_wsTableState.selectedRow)].name;
+    }
+
+    const StringRef filt = trim_ws(m_wsFilterInput.as_ref());
+    m_wsVars.clear();
+    m_wsVars.reserve(m_wsRawVars.size());
+    for (usize i = 0u; i < m_wsRawVars.size(); ++i) {
+        const auto& v = m_wsRawVars[i];
+        if (!filt.empty() &&
+            !contains_icase(v.name.as_ref(), filt) &&
+            !contains_icase(v.type_text.as_ref(), filt) &&
+            !contains_icase(v.preview.as_ref(), filt)) {
+            continue;
+        }
+        DeckWorkspaceVar copy{};
+        copy.name = v.name;
+        copy.type_text = v.type_text;
+        copy.dims_text = v.dims_text;
+        copy.elem_count = v.elem_count;
+        copy.byte_size = v.byte_size;
+        copy.is_plottable_1d = v.is_plottable_1d;
+        copy.is_plottable_2d = v.is_plottable_2d;
+        copy.preview = v.preview.clone();
+        copy.full_value = v.full_value.clone();
+        m_wsVars.push_back(keel::move(copy));
+    }
+    sort_ws_vars(m_wsVars, m_wsSortKey, m_wsSortAsc);
+
+    if (!keepName.empty()) {
+        m_wsTableState.selectedRow = -1;
+        for (usize i = 0u; i < m_wsVars.size(); ++i) {
+            if (m_wsVars[i].name.as_ref() == keepName.as_ref()) {
+                m_wsTableState.selectedRow = as<i32>(i);
+                break;
+            }
+        }
+    } else if (m_wsTableState.selectedRow >= as<i32>(m_wsVars.size())) {
+        m_wsTableState.selectedRow = m_wsVars.empty() ? -1 : as<i32>(m_wsVars.size() - 1u);
+    }
+}
+
+void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCommand) {
+    if (sessIdx >= m_termSessions.size()) return;
+    const StringRef trimmed = trim_ws(code);
+    if (trimmed.empty()) return;
+
+    auto& sess = *m_termSessions[sessIdx];
+    if (echoCommand) {
+        sess.consoleBuf.AppendCommand("m> ", code, guikit::UiVariant::Primary, {}, "..> ");
+        PushReplHistory(trimmed);
+    }
+
+    String outText;
+    bool isErr = false;
+    bool clearedScreen = false;
+    const bool ok = m_backend.evalMSession(sess.backendId, code, outText, isErr, clearedScreen);
+    if (clearedScreen) {
+        sess.consoleBuf.Clear();
+    }
+    if (!outText.empty()) {
+        if (isErr || !ok) {
+            sess.consoleBuf.AppendError(outText.as_ref());
+        } else {
+            sess.consoleBuf.AppendOutput(outText.as_ref());
+        }
+    }
+    sess.consoleBuf.ScrollToBottom();
+    SyncTerminalSessionCwd(sess);
+
+    // Auto-uncollapse Figures rail when a command creates a figure!
+    if (guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId)) {
+        const usize newFigCount = fh->FigureCount();
+        if (newFigCount > sess.lastFigureCount) {
+            EnsureDefaultTerminalLayout();
+            if (m_terminalDock.IsPanelCollapsed("term_figures")) {
+                keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
+            }
+        }
+        sess.lastFigureCount = newFigCount;
+    }
+
+    m_wsDirty = true;
+    RefreshWorkspaceVars(sess.backendId, true);
+    m_forceSnapshot = true;
+}
+
+void DeckWorkbench::SubmitTerminalLine(StringRef line) {
+    EnsureDefaultTerminalLayout();
+    const usize idx = ActiveTerminalSessionIndex();
+    SubmitSessionLine(idx, line, true);
+}
+
 void DeckWorkbench::AppendTerminalInfo(StringRef text) {
-    if (!text.empty()) {
-        m_consoleBuf.AppendInfo(text);
-        m_consoleBuf.ScrollToBottom();
+    if (text.empty()) return;
+    EnsureDefaultTerminalLayout();
+    const usize idx = ActiveTerminalSessionIndex();
+    if (idx < m_termSessions.size()) {
+        m_termSessions[idx]->consoleBuf.AppendInfo(text);
+        m_termSessions[idx]->consoleBuf.ScrollToBottom();
     }
 }
 
@@ -1462,7 +2233,8 @@ void DeckWorkbench::HandleGlobalShortcuts(guikit::Context& ui) {
     const auto mods = ui.GetKeyModifiers();
     const bool anyModal = m_powerModalOpen || m_shortcutModalOpen || m_copyModalOpen ||
                           m_mkdirModalOpen || m_newFileModalOpen || m_renameModalOpen ||
-                          m_deleteModalOpen || m_rollbackModalOpen || m_editorDiscardModalOpen;
+                          m_deleteModalOpen || m_rollbackModalOpen || m_editorDiscardModalOpen ||
+                          m_wsInspectModalOpen || m_figuresModalOpen || m_renameTermModalOpen;
 
     if (ui.IsKeyPressed(guikit::Key::Escape) && mods.ctrl) {
         if (m_section == DeckSection::RunningApp) {
@@ -1512,7 +2284,8 @@ void DeckWorkbench::HandleCommanderShortcuts(guikit::Context& ui) {
     const auto mods = ui.GetKeyModifiers();
     const bool anyModal = m_powerModalOpen || m_shortcutModalOpen || m_copyModalOpen ||
                           m_mkdirModalOpen || m_newFileModalOpen || m_renameModalOpen ||
-                          m_deleteModalOpen || m_rollbackModalOpen || m_editorDiscardModalOpen;
+                          m_deleteModalOpen || m_rollbackModalOpen || m_editorDiscardModalOpen ||
+                          m_wsInspectModalOpen || m_figuresModalOpen || m_renameTermModalOpen;
     if (anyModal) return;
 
     if (m_commanderMode == CommanderMode::Viewer) {
@@ -1694,10 +2467,10 @@ void DeckWorkbench::RenderShortcuts(guikit::Context& ui) {
     if (auto modal = Modal(ui, m_shortcutModalOpen)) {
         auto card = Card(ui, CardOptions{.gap = 10.0f, .padding = Padding::All(18.0f), .width = AxisSize::Fixed(460.0f), .height = SizeMode::Fit, .surface = SurfaceRole::Popup});
         Heading(ui, HeadingOptions{.label = (m_shortcutEditIdx >= 0) ? "Edit Shortcut" : "Add Shortcut", .level = HeadingLevel::H3});
-        static constexpr StringRef kKindLabels[4] = {"App (*.app)", "Script (*.nk)", "Driver (*.drv)", "Folder"};
+        static constexpr StringRef kKindLabels[4] = {"App (*.app)", "Script (*.m)", "Driver (*.drv)", "Folder"};
         Select(ui, m_shortcutKindIdx, ArrayRef<StringRef>(kKindLabels, 4u), SelectOptions{.placeholder = "Type"});
-        InputField(ui, m_shortcutTitleInput, InputFieldOptions{.placeholder = "Title (e.g. Spectrum Monitor)"});
-        InputField(ui, m_shortcutTargetInput, InputFieldOptions{.placeholder = "Path (e.g. /data/scripts/spectrum.nk)"});
+        InputField(ui, m_shortcutTitleInput, InputFieldOptions{.placeholder = "Title (e.g. Signal Demo)"});
+        InputField(ui, m_shortcutTargetInput, InputFieldOptions{.placeholder = "Path (e.g. /data/scripts/signals.m)"});
         InputField(ui, m_shortcutArgsInput, InputFieldOptions{.placeholder = "Arguments (optional)"});
         InputField(ui, m_shortcutCwdInput, InputFieldOptions{.placeholder = "Working directory (optional)"});
         {
@@ -1746,13 +2519,11 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
         auto scope = ui.IdScope((paneIdx == 0u) ? "commander_left_pane" : "commander_right_pane");
         auto& pane = m_panes[paneIdx];
         const bool isActive = (m_activePane == paneIdx);
-        auto card = Card(ui, CardOptions{
-            .gap = 6.0f,
-            .padding = Padding::All(8.0f),
+        auto col = Column(ui, ColumnOptions{
+            .gap = 0.0f,
+            .padding = Padding::All(0.0f),
             .width = SizeMode::Stretch,
             .height = SizeMode::Stretch,
-            .surface = isActive ? SurfaceRole::Raised : SurfaceRole::Flat,
-            .active = isActive
         });
 
         // Build breadcrumb segments & prefix table for AddressBar.
@@ -1851,20 +2622,28 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
             }
         };
 
-        const AddressBarResult addrRes = AddressBar(
-            ui,
-            pane.pathInput,
-            segments.as_ref(),
-            histItems.as_ref(),
-            keel::move(addrCbs),
-            AddressBarOptions{
-                .placeholder = "/data",
-                .emptyChildrenText = "No subdirectories",
-                .showTrailingSeparator = true,
-                .size = UiSize::Sm,
-                .width = SizeMode::Stretch,
-            }
-        );
+        AddressBarResult addrRes{};
+        if (auto tb = Toolbar(ui, ToolbarOptions{
+            .style = ToolbarStyle::Header,
+            .overflow = ToolbarOverflow::AutoCompact,
+            .padding = Padding::Symmetric(6.0f, 4.0f),
+            .size = UiSize::Sm,
+        })) {
+            addrRes = AddressBar(
+                ui,
+                pane.pathInput,
+                segments.as_ref(),
+                histItems.as_ref(),
+                keel::move(addrCbs),
+                AddressBarOptions{
+                    .placeholder = "/data",
+                    .emptyChildrenText = "No subdirectories",
+                    .showTrailingSeparator = true,
+                    .size = UiSize::Sm,
+                    .width = SizeMode::Stretch,
+                }
+            );
+        }
         pane.isEditingAddress = addrRes.isEditing;
         if (addrRes.isEditing || addrRes.response.clicked) {
             m_activePane = paneIdx;
@@ -2041,6 +2820,7 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
                 .emptyText = "(empty directory)",
                 .size = UiSize::Sm,
                 .height = SizeMode::Stretch,
+                .border = Border{.width = 0.0f, .radius = 0.0f},
             });
             tblRect = tbl.GetResponse().rect;
             tblId = tbl.GetResponse().id;
@@ -2109,9 +2889,9 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
                             pendingRowIdx = rIdx;
                         }
                     } else {
-                        if (is_app_path(e.name.as_ref()) || is_nk_script_path(e.name.as_ref()) || is_drv_path(e.name.as_ref())) {
+                        if (is_app_path(e.name.as_ref()) || is_m_script_path(e.name.as_ref()) || is_drv_path(e.name.as_ref())) {
                             const StringRef runLbl = is_drv_path(e.name.as_ref()) ? "Load Driver" :
-                                                     is_nk_script_path(e.name.as_ref()) ? "Run Script" : "Run App";
+                                                     is_m_script_path(e.name.as_ref()) ? "Run Script" : "Run App";
                             if (rMenu.Item(runLbl, {.shortcut = "Enter", .icon = Icon::Play()})) {
                                 pendingCmd = PaneMenuCmd::ActivateRow;
                                 pendingRowIdx = rIdx;
@@ -2300,12 +3080,14 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
                 break;
         }
 
-        // Far-style compact pane footer summary.
-        {
-            auto ftr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
+        // Far-style flush pane StatusBar summary.
+        if (auto sb = StatusBar(ui, StatusBarOptions{
+            .showResizeGrip = false,
+            .size = UiSize::Sm,
+        })) {
             char selBuf[160]{};
             char szBuf[40]{};
-            StringRef selText = "";
+            StringRef selText = pane.path.as_ref();
             if (IsParentRowSelected(paneIdx)) {
                 selText = "..  <Parent directory>";
             } else if (const DeckDirEntry* selEntry = SelectedCommanderEntry(paneIdx)) {
@@ -2314,31 +3096,40 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
                     : format_buf(selBuf, "{}  ({})", selEntry->name.as_ref(),
                                  format_bytes_short(selEntry->size, szBuf, sizeof(szBuf)));
             }
-            Text(ui, selText, TextOptions{.role = TextRole::CodeSmall, .variant = isActive ? UiVariant::Info : UiVariant::Muted});
-            Spacer(ui);
+            sb.Segment(StatusItemOptions{
+                .text = selText,
+                .dotColor = isActive ? ui.GetTheme().palette.accent : Color::Transparent(),
+                .priority = 2,
+            });
+            sb.Spacer();
             char sumBuf[96]{};
             char totBuf[40]{};
-            Text(ui, format_buf(sumBuf, "{} dirs, {} files ({})",
-                                pane.dirCount, pane.fileCount,
-                                format_bytes_short(pane.totalFileBytes, totBuf, sizeof(totBuf))),
-                 TextOptions{.role = TextRole::CodeSmall, .variant = UiVariant::Muted});
+            sb.Segment(StatusItemOptions{
+                .text = format_buf(sumBuf, "{} dirs, {} files ({})",
+                                   pane.dirCount, pane.fileCount,
+                                   format_bytes_short(pane.totalFileBytes, totBuf, sizeof(totBuf))),
+                .priority = 1,
+            });
         }
     };
 
     auto renderQuickViewPane = [&]() {
-        auto qcard = Card(ui, CardOptions{
-            .gap = 6.0f,
-            .padding = Padding::All(8.0f),
+        auto qcol = Column(ui, ColumnOptions{
+            .gap = 0.0f,
+            .padding = Padding::All(0.0f),
             .width = SizeMode::Stretch,
             .height = SizeMode::Stretch,
-            .surface = SurfaceRole::Sunken
         });
-        {
-            auto qhdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-            Tag(ui, "QUICK VIEW", TagOptions{.variant = UiVariant::Info});
+        if (auto tb = Toolbar(ui, ToolbarOptions{
+            .style = ToolbarStyle::Header,
+            .overflow = ToolbarOverflow::AutoCompact,
+            .padding = Padding::Symmetric(8.0f, 4.0f),
+            .size = UiSize::Sm,
+        })) {
+            Tag(ui, "QUICK VIEW", TagOptions{.size = UiSize::Sm, .variant = UiVariant::Info});
             Text(ui, m_quickViewPath.as_ref(), TextOptions{.role = TextRole::CodeSmall});
-            Spacer(ui);
-            if (Button(ui, ButtonOptions{.icon = Icon::Close(), .tooltip = "Close Quick View (Ctrl+Q)", .size = UiSize::Xs, .style = ButtonStyle::Ghost}).clicked) {
+            tb.Spacer();
+            if (tb.Action(ToolButtonOptions{.icon = Icon::Close(), .square = true, .tooltip = "Close Quick View (Ctrl+Q)"}).clicked) {
                 SetCommanderQuickView(false);
             }
         }
@@ -2348,6 +3139,7 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
         qopts.wordWrap = false;
         qopts.syntax = syntax_for_vfs_path(m_quickViewPath.as_ref());
         qopts.height = SizeMode::Stretch;
+        qopts.border = Border{.width = 0.0f, .radius = 0.0f};
         TextArea(ui, StringRef(m_quickViewText.as_ref()), qopts);
     };
 
@@ -2355,6 +3147,7 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
         auto split = SplitView(ui, m_commanderSplit, SplitViewOptions{
             .orientation = Orientation::Horizontal,
             .defaultRatio = 0.5f,
+            .sashSize = 5.0f,
             .width = SizeMode::Stretch,
             .height = SizeMode::Stretch,
         });
@@ -2370,9 +3163,17 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
         }
     }
 
-    // Far-style full-width bottom function key bar.
+    Separator(ui);
+
+    // Far-style full-width flush bottom function key bar.
     {
-        auto kb = Row(ui, RowOptions{.gap = 6.0f, .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
+        auto kb = Row(ui, RowOptions{
+            .gap = 6.0f,
+            .padding = Padding::Symmetric(6.0f, 5.0f),
+            .align = Alignment::Center,
+            .width = SizeMode::Stretch,
+            .height = AxisSize::Fit(),
+        });
         const DeckDirEntry* sel = SelectedCommanderEntry(m_activePane);
         const bool hasSel = (sel != nullptr);
         const bool hasFileSel = (sel != nullptr && !sel->is_dir);
@@ -2409,11 +3210,15 @@ void DeckWorkbench::RenderCommanderPanels(guikit::Context& ui) {
 
 void DeckWorkbench::RenderCommanderViewer(guikit::Context& ui) {
     using namespace guikit;
-    {
-        auto hdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-        Tag(ui, m_viewerIsBinary ? "HEX VIEW" : "VIEW", TagOptions{.variant = UiVariant::Info});
+    if (auto tb = Toolbar(ui, ToolbarOptions{
+        .style = ToolbarStyle::Header,
+        .overflow = ToolbarOverflow::AutoCompact,
+        .padding = Padding::Symmetric(8.0f, 4.0f),
+        .size = UiSize::Sm,
+    })) {
+        Tag(ui, m_viewerIsBinary ? "HEX VIEW" : "VIEW", TagOptions{.size = UiSize::Sm, .variant = UiVariant::Info});
         Text(ui, m_viewerPath.as_ref(), TextOptions{.role = TextRole::TitleSmall});
-        Spacer(ui);
+        tb.Spacer();
         if (!m_viewerIsBinary) {
             if (Button(ui, ButtonOptions{.text = "Edit", .badge = "F4", .icon = Icon::Edit(), .size = UiSize::Sm, .style = ButtonStyle::Soft}).clicked) {
                 const FixedString<192> p = m_viewerPath;
@@ -2441,10 +3246,12 @@ void DeckWorkbench::RenderCommanderViewer(guikit::Context& ui) {
     }
     vopts.width = SizeMode::Stretch;
     vopts.height = SizeMode::Stretch;
+    vopts.border = Border{.width = 0.0f, .radius = 0.0f};
     TextArea(ui, StringRef(m_viewerText.as_ref()), vopts);
 
+    Separator(ui);
     {
-        auto kb = Row(ui, RowOptions{.gap = 6.0f, .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
+        auto kb = Row(ui, RowOptions{.gap = 6.0f, .padding = Padding::Symmetric(6.0f, 5.0f), .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
         if (Button(ui, ButtonOptions{.text = "Wrap", .badge = "F2", .active = m_viewerWordWrap, .focusable = false, .size = UiSize::Sm, .width = SizeMode::Stretch, .style = ButtonStyle::Soft}).clicked) {
             m_viewerWordWrap = !m_viewerWordWrap;
         }
@@ -2464,19 +3271,22 @@ void DeckWorkbench::RenderCommanderViewer(guikit::Context& ui) {
 
 void DeckWorkbench::RenderCommanderEditor(guikit::Context& ui) {
     using namespace guikit;
-    const bool isNk = is_nk_script_path(m_editorPath.as_ref());
-    {
-        auto hdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
+    const bool isM = is_m_script_path(m_editorPath.as_ref());
+    if (auto tb = Toolbar(ui, ToolbarOptions{
+        .style = ToolbarStyle::Header,
+        .overflow = ToolbarOverflow::AutoCompact,
+        .padding = Padding::Symmetric(8.0f, 4.0f),
+        .size = UiSize::Sm,
+    })) {
         Tag(ui, m_editorDirty ? "MODIFIED" : "EDIT",
-            TagOptions{.variant = m_editorDirty ? UiVariant::Warning : UiVariant::Success});
+            TagOptions{.size = UiSize::Sm, .variant = m_editorDirty ? UiVariant::Warning : UiVariant::Success});
         Text(ui, m_editorPath.as_ref(), TextOptions{.role = TextRole::TitleSmall});
-        Spacer(ui);
-        if (isNk) {
+        tb.Spacer();
+        if (isM) {
             if (Button(ui, ButtonOptions{.text = "Save & Run", .icon = Icon::Play(), .size = UiSize::Sm, .style = ButtonStyle::Soft, .variant = UiVariant::Info}).clicked) {
                 if (!m_editorDirty || SaveCommanderEditor()) {
                     String msg;
-                    u64 appId = 0u;
-                    const bool ok = RunOrFocusNkScript(m_editorPath.as_ref(), msg, appId);
+                    const bool ok = RunMScript(m_editorPath.as_ref(), msg);
                     SetStatus(msg.as_ref(), !ok);
                     m_lastLaunchTitle.assign(path_basename(m_editorPath.as_ref()));
                     m_lastLaunchOutput.assign(msg.as_ref());
@@ -2501,13 +3311,15 @@ void DeckWorkbench::RenderCommanderEditor(guikit::Context& ui) {
     eopts.controller = m_editorCtrl;
     eopts.width = SizeMode::Stretch;
     eopts.height = SizeMode::Stretch;
+    eopts.border = Border{.width = 0.0f, .radius = 0.0f};
     const auto eres = CodeEditor(ui, m_editorText, eopts);
     if (eres.changed) {
         m_editorDirty = true;
     }
 
+    Separator(ui);
     {
-        auto kb = Row(ui, RowOptions{.gap = 6.0f, .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
+        auto kb = Row(ui, RowOptions{.gap = 6.0f, .padding = Padding::Symmetric(6.0f, 5.0f), .align = Alignment::Center, .width = SizeMode::Stretch, .height = AxisSize::Fit()});
         if (Button(ui, ButtonOptions{.text = "Save", .badge = "F2", .focusable = false, .size = UiSize::Sm, .width = SizeMode::Stretch, .style = ButtonStyle::Soft, .variant = m_editorDirty ? UiVariant::Primary : UiVariant::Default}).clicked) {
             keel::discard(SaveCommanderEditor());
         }
@@ -2620,7 +3432,7 @@ void DeckWorkbench::RenderCommanderModals(guikit::Context& ui) {
     if (auto modal = Modal(ui, m_newFileModalOpen)) {
         auto card = Card(ui, CardOptions{.gap = 10.0f, .padding = Padding::All(18.0f), .width = AxisSize::Fixed(400.0f), .height = SizeMode::Fit, .surface = SurfaceRole::Popup});
         Heading(ui, HeadingOptions{.label = "Create & Edit File (Shift+F4)", .level = HeadingLevel::H3});
-        const auto inp = InputField(ui, m_newFileNameInput, InputFieldOptions{.placeholder = "File name (e.g. script.nk)"});
+        const auto inp = InputField(ui, m_newFileNameInput, InputFieldOptions{.placeholder = "File name (e.g. script.m)"});
         auto btns = Row(ui, RowOptions{.gap = 8.0f, .justify = Justify::End, .height = AxisSize::Fit()});
         if (Button(ui, ButtonOptions{.text = "Cancel", .style = ButtonStyle::Ghost}).clicked) modal.Close();
         if ((Button(ui, ButtonOptions{.text = "Edit", .variant = UiVariant::Primary}).clicked || inp.submitted) &&
@@ -2681,40 +3493,1037 @@ void DeckWorkbench::RenderCommanderModals(guikit::Context& ui) {
 
 void DeckWorkbench::RenderTerminal(guikit::Context& ui) {
     using namespace guikit;
+    EnsureDefaultTerminalLayout();
+
+    m_activeTermSessIdx = ActiveTerminalSessionIndex();
+    const usize activeIdx = m_activeTermSessIdx;
+    auto& activeSess = *m_termSessions[activeIdx];
+    RefreshWorkspaceVars(activeSess.backendId, false);
+
+    plot::IFigureHost* activeFigHost = m_backend.getMFigureHost(activeSess.backendId);
+    const usize figCount = activeFigHost ? activeFigHost->FigureCount() : 0u;
+    if (figCount > activeSess.lastFigureCount && m_terminalDock.IsPanelCollapsed("term_figures")) {
+        keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
+    }
+    activeSess.lastFigureCount = figCount;
+
+    char wsBadgeBuf[24]{};
+    char figBadgeBuf[24]{};
+    const StringRef wsBadge = !m_wsRawVars.empty()
+        ? format_buf(wsBadgeBuf, "{}", m_wsRawVars.size())
+        : StringRef{};
+    const StringRef figBadge = (figCount > 0u)
+        ? format_buf(figBadgeBuf, "{}", figCount)
+        : StringRef{};
+
+    Optional<usize> pendingCloseSess{};
+    bool pendingNewSess = false;
+    String pendingNewSessCwd{};
+
     {
-        auto hdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
-        Heading(ui, HeadingOptions{.label = "Terminal", .level = HeadingLevel::H2, .width = AxisSize::Fit()});
-        Tag(ui, m_snap.nk_available ? "nk_lang VM ready" : "nk.app pending",
-            TagOptions{.variant = m_snap.nk_available ? UiVariant::Success : UiVariant::Warning});
-        Tag(ui, "/data/numkit/packages", TagOptions{.variant = UiVariant::Default});
-        Spacer(ui);
-        if (!m_consolePendingInput.empty()) {
-            if (Button(ui, ButtonOptions{.text = "Cancel Multi-line", .icon = Icon::Close(), .size = UiSize::Sm, .style = ButtonStyle::Soft, .variant = UiVariant::Warning}).clicked) {
-                m_consolePendingInput.clear();
-                m_consoleBuf.AppendInfo("Multi-line input cancelled.");
+        auto dock = DockArea(ui, m_terminalDock, DockAreaOptions{
+            .sashSize = 5.0f,
+            .minPaneSize = 140.0f,
+            .resizable = true,
+            .reorderable = true,
+            .dockable = true,
+            .tearable = false,
+            .collapsible = true,
+            .collapsedRailSize = 34.0f,
+            .expandable = true,
+            .showTabBarForSingle = true,
+            .tabStyle = TabBarStyle::Underline,
+            .size = UiSize::Sm,
+            .width = SizeMode::Stretch,
+            .height = SizeMode::Stretch,
+        });
+
+        // 1. Left ToolPane: Workspace
+        if (auto wsPanel = dock.Panel("term_workspace", DockPanelOptions{
+            .title = "Workspace",
+            .icon = Icon::Table(),
+            .badge = wsBadge,
+            .dragFlags = DockDragFlags::ToolPane,
+            .defaultSide = DockSide::Left,
+            .defaultTargetGroup = "term_sessions",
+            .defaultRatio = 0.23f,
+            .closable = false,
+            .expandable = true,
+            .collapsible = true,
+            .gap = 6.0f,
+            .padding = Padding::All(6.0f),
+            .tooltip = "Active Terminal Session Variables",
+        })) {
+            RenderTerminalWorkspacePane(ui, activeIdx);
+        }
+
+        // 2. Center Document Group: Independent `m>` Sessions
+        const bool canCloseTabs = (m_termSessions.size() > 1u);
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            auto& sess = *m_termSessions[i];
+            auto sessPanel = dock.Panel(sess.panelId.as_ref(), DockPanelOptions{
+                .title = sess.title.as_ref(),
+                .icon = Icon::RunSection(),
+                .group = "term_sessions",
+                .dragFlags = DockDragFlags::Document,
+                .defaultSide = DockSide::Center,
+                .defaultTargetGroup = "term_sessions",
+                .closable = canCloseTabs,
+                .deferClose = true,
+                .expandable = true,
+                .collapsible = false,
+                .gap = 0.0f,
+                .padding = Padding::All(0.0f),
+                .tooltip = sess.cwd.as_ref(),
+            });
+            if (sessPanel.Closed() && canCloseTabs) {
+                pendingCloseSess = i;
+            }
+            if (auto tabMenu = ContextMenuOnRightClick(ui, sessPanel.TabResponse(), {.size = UiSize::Sm})) {
+                if (tabMenu.Item("New Session", {.icon = Icon::Plus()})) {
+                    pendingNewSess = true;
+                    pendingNewSessCwd = String::from(sess.cwd.as_ref());
+                }
+                if (tabMenu.Item("Rename Session...", {.icon = Icon::Edit()})) {
+                    m_renameTermModalOpen = true;
+                    m_renameTermOrdinal = sess.ordinal;
+                    m_renameTermInput = String::from(sess.customTitle.as_ref());
+                }
+                tabMenu.Separator();
+                if (tabMenu.Item("Reset Session", {.icon = Icon::Refresh()})) {
+                    m_backend.resetMSession(sess.backendId);
+                    sess.figuresGallery.Clear();
+                    sess.figuresExplorer.Clear();
+                    sess.lastFigureCount = 0u;
+                    sess.consoleBuf.AppendInfo("M session reset (variables & figures cleared).");
+                    m_wsDirty = true;
+                }
+                if (tabMenu.Item("Clear Transcript", {.icon = Icon::Trash()})) {
+                    sess.consoleBuf.Clear();
+                }
+                if (canCloseTabs) {
+                    tabMenu.Separator();
+                    if (tabMenu.Item("Close Session", {.icon = Icon::Close(), .variant = UiVariant::Danger})) {
+                        pendingCloseSess = i;
+                    }
+                }
+            }
+            if (sessPanel) {
+                RenderTerminalSessionPane(ui, i);
             }
         }
-        if (Button(ui, ButtonOptions{.text = "Reset Session", .icon = Icon::Refresh(), .size = UiSize::Sm, .style = ButtonStyle::Ghost}).clicked) {
-            m_consolePendingInput.clear();
-            m_backend.resetNkRepl();
-            m_consoleBuf.AppendInfo("NumKit REPL session reset.");
-        }
-        if (Button(ui, ButtonOptions{.text = "Clear", .icon = Icon::Trash(), .size = UiSize::Sm, .style = ButtonStyle::Ghost}).clicked) {
-            m_consolePendingInput.clear();
-            m_consoleBuf.Clear();
+
+        // 3. Right ToolPane: Figures (`FiguresGallery` compact dock + `deferExpand` -> `FiguresExplorer` modal)
+        {
+            auto figPanel = dock.Panel("term_figures", DockPanelOptions{
+                .title = "Figures",
+                .icon = Icon::LineChart(),
+                .badge = figBadge,
+                .dragFlags = DockDragFlags::ToolPane,
+                .defaultSide = DockSide::Right,
+                .defaultTargetGroup = "term_sessions",
+                .defaultRatio = 0.28f,
+                .closable = false,
+                .expandable = true,
+                .deferExpand = true,
+                .expandTooltip = "Open Figures Explorer (double-click tab)",
+                .collapsible = true,
+                .gap = 0.0f,
+                .padding = Padding::All(0.0f),
+                .tooltip = "Live Figure Previews (`plot`, `surf`, `imagesc`)",
+            });
+            if (figPanel.ExpandRequested()) {
+                OpenFiguresOverviewModal(activeIdx);
+            }
+            if (figPanel) {
+                RenderTerminalFiguresPane(ui, activeIdx);
+            }
         }
     }
 
+    RenderTerminalFiguresModal(ui, activeIdx);
+
+    if (pendingNewSess) {
+        keel::discard(CreateTerminalSession(pendingNewSessCwd.as_ref()));
+    } else if (pendingCloseSess.has_value()) {
+        CloseTerminalSession(*pendingCloseSess);
+    }
+
+    const usize postActIdx = ActiveTerminalSessionIndex();
+    const u32 postActOrd = (postActIdx < m_termSessions.size()) ? m_termSessions[postActIdx]->ordinal : 0u;
+    if (m_uiConfigLoaded &&
+        (m_terminalDock.PersistentRevision() != m_lastSavedTermDockRev ||
+         postActOrd != m_lastSavedActiveTermOrdinal)) {
+        SaveUiConfig();
+    }
+
+    // Rename Terminal Session Modal
+    if (auto modal = Modal(ui, m_renameTermModalOpen)) {
+        auto card = Card(ui, CardOptions{
+            .gap = 10.0f,
+            .padding = Padding::All(18.0f),
+            .width = AxisSize::Fixed(390.0f),
+            .height = SizeMode::Fit,
+            .surface = SurfaceRole::Popup,
+        });
+        usize targetIdx = m_termSessions.size();
+        for (usize i = 0u; i < m_termSessions.size(); ++i) {
+            if (m_termSessions[i]->ordinal == m_renameTermOrdinal) {
+                targetIdx = i;
+                break;
+            }
+        }
+        char phBuf[64]{};
+        const StringRef defTitle = format_buf(phBuf, "Session {} (leave empty for default)", m_renameTermOrdinal);
+        Heading(ui, HeadingOptions{.label = "Rename Terminal Session", .level = HeadingLevel::H3});
+        const auto inp = InputField(ui, m_renameTermInput, InputFieldOptions{
+            .placeholder = defTitle,
+            .clearable = true,
+        });
+        auto btns = Row(ui, RowOptions{.gap = 8.0f, .justify = Justify::End, .height = AxisSize::Fit()});
+        if (targetIdx < m_termSessions.size() && !m_termSessions[targetIdx]->customTitle.empty()) {
+            if (Button(ui, ButtonOptions{.text = "Reset Default", .style = ButtonStyle::Soft}).clicked) {
+                SetTerminalSessionTitle(targetIdx, {});
+                modal.Close();
+            }
+        }
+        Spacer(ui);
+        if (Button(ui, ButtonOptions{.text = "Cancel", .style = ButtonStyle::Ghost}).clicked) {
+            modal.Close();
+        }
+        if (Button(ui, ButtonOptions{.text = "Save", .variant = UiVariant::Primary}).clicked || inp.submitted) {
+            if (targetIdx < m_termSessions.size()) {
+                SetTerminalSessionTitle(targetIdx, m_renameTermInput.as_ref());
+            }
+            modal.Close();
+        }
+    }
+
+    // Workspace Variable Inspector Modal
+    if (auto modal = Modal(ui, m_wsInspectModalOpen)) {
+        auto card = Card(ui, CardOptions{
+            .gap = 10.0f,
+            .padding = Padding::All(16.0f),
+            .width = AxisSize::Fixed(560.0f),
+            .height = AxisSize::Fixed(420.0f),
+            .surface = SurfaceRole::Popup
+        });
+        {
+            auto hdr = Row(ui, RowOptions{.gap = 8.0f, .align = Alignment::Center, .height = AxisSize::Fit()});
+            Heading(ui, HeadingOptions{.label = m_wsInspectVar.name.as_ref(), .level = HeadingLevel::H3, .width = AxisSize::Fit()});
+            Tag(ui, m_wsInspectVar.type_text.as_ref(), TagOptions{.variant = UiVariant::Info});
+            Tag(ui, m_wsInspectVar.dims_text.as_ref(), TagOptions{.variant = UiVariant::Default});
+            char szB[40]{};
+            Tag(ui, format_bytes_short(m_wsInspectVar.byte_size, szB, sizeof(szB)), TagOptions{.variant = UiVariant::Default});
+            Spacer(ui);
+            if (m_wsInspectVar.is_plottable_1d) {
+                if (Button(ui, ButtonOptions{.text = "Plot Line", .icon = Icon::LineChart(), .size = UiSize::Xs, .style = ButtonStyle::Soft, .variant = UiVariant::Primary}).clicked) {
+                    const String cmd = format("plot({}, '{}'); title('{}');", m_wsInspectVar.name.as_ref(), m_wsInspectVar.name.as_ref(), m_wsInspectVar.name.as_ref());
+                    SubmitSessionLine(ActiveTerminalSessionIndex(), cmd.as_ref(), true);
+                    modal.Close();
+                }
+            } else if (m_wsInspectVar.is_plottable_2d) {
+                if (Button(ui, ButtonOptions{.text = "Plot Heatmap", .icon = Icon::Heatmap(), .size = UiSize::Xs, .style = ButtonStyle::Soft, .variant = UiVariant::Primary}).clicked) {
+                    const String cmd = format("imagesc({}); colorbar; title('{}');", m_wsInspectVar.name.as_ref(), m_wsInspectVar.name.as_ref());
+                    SubmitSessionLine(ActiveTerminalSessionIndex(), cmd.as_ref(), true);
+                    modal.Close();
+                }
+            }
+            if (Button(ui, ButtonOptions{.text = "Copy", .icon = Icon::Copy(), .size = UiSize::Xs, .style = ButtonStyle::Soft}).clicked) {
+                ui.SetClipboardText(m_wsInspectVar.full_value.as_ref());
+                SetStatus("Copied variable value", false);
+            }
+            if (Button(ui, ButtonOptions{.text = "Delete", .icon = Icon::Trash(), .size = UiSize::Xs, .style = ButtonStyle::Soft, .variant = UiVariant::Danger}).clicked) {
+                const usize curIdx = ActiveTerminalSessionIndex();
+                if (curIdx < m_termSessions.size()) {
+                    const u64 sid = m_termSessions[curIdx]->backendId;
+                    if (m_backend.removeMSessionVar(sid, m_wsInspectVar.name.as_ref())) {
+                        RefreshWorkspaceVars(sid, true);
+                        char sb[128]{};
+                        SetStatus(format_buf(sb, "Deleted variable '{}'", m_wsInspectVar.name.as_ref()), false);
+                    }
+                }
+                modal.Close();
+            }
+            if (Button(ui, ButtonOptions{.icon = Icon::Close(), .size = UiSize::Xs, .style = ButtonStyle::Ghost}).clicked) {
+                modal.Close();
+            }
+        }
+        TextArea(ui, StringRef(m_wsInspectVar.full_value.as_ref()), TextAreaOptions{
+            .readOnly = true,
+            .showLineNumbers = true,
+            .wordWrap = false,
+            .width = SizeMode::Stretch,
+            .height = SizeMode::Stretch,
+        });
+    }
+}
+
+void DeckWorkbench::RenderTerminalWorkspacePane(guikit::Context& ui, usize activeSessIdx) {
+    using namespace guikit;
+    if (activeSessIdx >= m_termSessions.size()) return;
+    auto& sess = *m_termSessions[activeSessIdx];
+
+    // Inline AutoCompact Toolbar (`UiSize::Sm`, matching FiguresGallery & Commander)
+    if (auto tb = Toolbar(ui, ToolbarOptions{
+        .style = ToolbarStyle::Inline,
+        .overflow = ToolbarOverflow::AutoCompact,
+        .border = Border{.width = 0.0f, .radius = 0.0f},
+        .size = UiSize::Sm,
+    })) {
+        if (InputField(ui, m_wsFilterInput, InputFieldOptions{
+            .placeholder = "Filter variables...",
+            .prefix = Icon::Search(),
+            .clearable = true,
+            .size = UiSize::Sm,
+            .width = SizeMode::Stretch,
+        }).changed) {
+            RebuildWorkspaceVarsView();
+        }
+        if (tb.Action(ToolButtonOptions{
+            .icon = Icon::Trash(),
+            .square = true,
+            .tooltip = "Clear Workspace Variables",
+            .disabled = m_wsRawVars.empty(),
+        }).clicked) {
+            m_backend.clearMSessionVars(sess.backendId);
+            sess.consoleBuf.AppendMuted("Workspace variables cleared.");
+            RefreshWorkspaceVars(sess.backendId, true);
+        }
+    }
+
+    const bool hasExtraCols = m_wsShowValue || m_wsShowType || m_wsShowSize || m_wsShowBytes;
+    TableColumn cols[5]{};
+    Optional<WorkspaceSortKey> colKeys[5]{};
+    usize colCount = 0u;
+
+    cols[colCount] = TableColumn{
+        .title = "Name",
+        .flex = 1.3f,
+        .minWidth = 74.0f,
+        .sortable = true,
+        .resizable = hasExtraCols,
+    };
+    colKeys[colCount++] = WorkspaceSortKey::Name;
+
+    if (m_wsShowValue) {
+        cols[colCount] = TableColumn{
+            .title = "Value",
+            .flex = 2.0f,
+            .minWidth = 84.0f,
+            .sortable = false,
+            .resizable = true,
+        };
+        colKeys[colCount++] = kNullOpt;
+    }
+    if (m_wsShowType) {
+        cols[colCount] = TableColumn{
+            .title = "Type",
+            .width = 88.0f,
+            .minWidth = 64.0f,
+            .sortable = true,
+            .resizable = true,
+        };
+        colKeys[colCount++] = WorkspaceSortKey::Type;
+    }
+    if (m_wsShowSize) {
+        cols[colCount] = TableColumn{
+            .title = "Size",
+            .width = 68.0f,
+            .minWidth = 54.0f,
+            .align = Alignment::End,
+            .sortable = true,
+            .resizable = true,
+        };
+        colKeys[colCount++] = WorkspaceSortKey::Size;
+    }
+    if (m_wsShowBytes) {
+        cols[colCount] = TableColumn{
+            .title = "Bytes",
+            .width = 72.0f,
+            .minWidth = 56.0f,
+            .align = Alignment::End,
+            .sortable = true,
+            .resizable = true,
+        };
+        colKeys[colCount++] = WorkspaceSortKey::Bytes;
+    }
+
+    i32 activeSortCol = -1;
+    for (usize c = 0u; c < colCount; ++c) {
+        if (colKeys[c].has_value() && *colKeys[c] == m_wsSortKey) {
+            activeSortCol = as<i32>(c);
+            break;
+        }
+    }
+    m_wsTableState.sortColumn = activeSortCol;
+    m_wsTableState.sortDirection = (activeSortCol >= 0)
+        ? (m_wsSortAsc ? TableSortDirection::Ascending : TableSortDirection::Descending)
+        : TableSortDirection::None;
+
+    enum class WsCmd : u8 {
+        None = 0u,
+        Inspect,
+        Plot1D,
+        Plot2D,
+        PrintInTerminal,
+        CopyText,
+        DeleteVar,
+        ClearAll,
+    };
+    WsCmd pendingCmd = WsCmd::None;
+    usize pendingIdx = 0u;
+    String pendingText{};
+    bool needRebuild = false;
+
+    auto emitWsColChecks = [&](MenuScope& menu) {
+        if (menu.Checkbox("Value", m_wsShowValue, {.keepOpen = true})) {
+            needRebuild = true;
+        }
+        if (menu.Checkbox("Type", m_wsShowType, {.keepOpen = true})) {
+            clamp_ws_sort_key(m_wsShowType, m_wsShowSize, m_wsShowBytes, m_wsSortKey);
+            needRebuild = true;
+        }
+        if (menu.Checkbox("Size", m_wsShowSize, {.keepOpen = true})) {
+            clamp_ws_sort_key(m_wsShowType, m_wsShowSize, m_wsShowBytes, m_wsSortKey);
+            needRebuild = true;
+        }
+        if (menu.Checkbox("Bytes", m_wsShowBytes, {.keepOpen = true})) {
+            clamp_ws_sort_key(m_wsShowType, m_wsShowSize, m_wsShowBytes, m_wsSortKey);
+            needRebuild = true;
+        }
+    };
+
+    auto emitWsSortItems = [&](MenuScope& menu) {
+        const WorkspaceSortKey prevKey = m_wsSortKey;
+        const bool prevAsc = m_wsSortAsc;
+        keel::discard(menu.Radio("Name", m_wsSortKey, WorkspaceSortKey::Name));
+        keel::discard(menu.Radio("Type", m_wsSortKey, WorkspaceSortKey::Type));
+        keel::discard(menu.Radio("Size", m_wsSortKey, WorkspaceSortKey::Size));
+        keel::discard(menu.Radio("Bytes", m_wsSortKey, WorkspaceSortKey::Bytes));
+        menu.Separator();
+        keel::discard(menu.Radio("Ascending", m_wsSortAsc, true));
+        keel::discard(menu.Radio("Descending", m_wsSortAsc, false));
+        if (m_wsSortKey != prevKey || m_wsSortAsc != prevAsc) {
+            ensure_ws_sort_column_visible(m_wsSortKey, m_wsShowType, m_wsShowSize, m_wsShowBytes);
+            needRebuild = true;
+        }
+    };
+
+    auto resetWsCols = [&]() {
+        m_wsShowValue = true;
+        m_wsShowType = true;
+        m_wsShowSize = false;
+        m_wsShowBytes = false;
+        m_wsSortKey = WorkspaceSortKey::Name;
+        m_wsSortAsc = true;
+        m_wsTableState.columnOrder.clear();
+        ++m_wsTableResetRev;
+        needRebuild = true;
+    };
+
+    auto emitWsViewSubmenus = [&](MenuScope& menu) {
+        if (auto showSub = menu.SubMenu("Show")) {
+            emitWsColChecks(showSub);
+            showSub.Separator();
+            if (showSub.Item("Reset Default Columns")) resetWsCols();
+        }
+        if (auto sortSub = menu.SubMenu("Sort By")) {
+            emitWsSortItems(sortSub);
+        }
+    };
+
+    static constexpr f32 kWsHeaderH = 26.0f;
+    Rect tblRect{};
+    Id tblId = Id::Null();
+    bool rowRightClicked = false;
+
+    {
+        auto revScope = ui.IdScope(m_wsTableResetRev);
+        auto tbl = Table(ui, m_wsTableState, ArrayRef<TableColumn>(cols, colCount), TableOptions{
+            .totalRows = m_wsVars.size(),
+            .headerHeight = kWsHeaderH,
+            .emptyText = m_wsRawVars.empty() ? "No variables in session" : "No matching variables",
+            .size = UiSize::Sm,
+            .height = SizeMode::Stretch,
+        });
+        tblRect = tbl.GetResponse().rect;
+        tblId = tbl.GetResponse().id;
+
+        if (tbl.SortChanged() && tbl.SortedColumn() >= 0 && as<usize>(tbl.SortedColumn()) < colCount) {
+            const auto sk = colKeys[as<usize>(tbl.SortedColumn())];
+            if (sk.has_value()) {
+                m_wsSortKey = *sk;
+                m_wsSortAsc = (tbl.SortDirection() != TableSortDirection::Descending);
+                needRebuild = true;
+            }
+        }
+        while (auto row = tbl.NextRow()) {
+            const usize rIdx = row.Index();
+            const auto& v = m_wsVars[rIdx];
+            char szBuf[40]{};
+            tbl.TextCell(v.name.as_ref());
+            if (m_wsShowValue) tbl.TextCell(v.preview.as_ref());
+            if (m_wsShowType)  tbl.TextCell(v.type_text.as_ref());
+            if (m_wsShowSize)  tbl.TextCell(v.dims_text.as_ref());
+            if (m_wsShowBytes) tbl.TextCell(format_bytes_short(v.byte_size, szBuf, sizeof(szBuf)));
+
+            const Response rowRes = row.GetResponse();
+            if (rowRes.rightClicked) {
+                rowRightClicked = true;
+                m_wsTableState.selectedRow = as<i32>(rIdx);
+            }
+            if (auto rMenu = ContextMenuOnRightClick(ui, rowRes, {.size = UiSize::Sm})) {
+                tbl.HighlightRow(rIdx);
+                if (rMenu.Item("Inspect Value...", {.shortcut = "Enter", .icon = Icon::Eye()})) {
+                    pendingCmd = WsCmd::Inspect;
+                    pendingIdx = rIdx;
+                }
+                if (v.is_plottable_1d) {
+                    if (rMenu.Item("Plot Line", {.icon = Icon::LineChart()})) {
+                        pendingCmd = WsCmd::Plot1D;
+                        pendingIdx = rIdx;
+                    }
+                } else if (v.is_plottable_2d) {
+                    if (rMenu.Item("Plot Heatmap", {.icon = Icon::Heatmap()})) {
+                        pendingCmd = WsCmd::Plot2D;
+                        pendingIdx = rIdx;
+                    }
+                }
+                if (rMenu.Item("Print in Terminal", {.icon = Icon::Play()})) {
+                    pendingCmd = WsCmd::PrintInTerminal;
+                    pendingIdx = rIdx;
+                }
+                rMenu.Separator();
+                if (rMenu.Item("Copy Name", {.icon = Icon::Copy()})) {
+                    pendingCmd = WsCmd::CopyText;
+                    pendingText = String::from(v.name.as_ref());
+                }
+                if (rMenu.Item("Copy Value")) {
+                    pendingCmd = WsCmd::CopyText;
+                    pendingText = v.full_value.clone();
+                }
+                rMenu.Separator();
+                if (rMenu.Item("Delete Variable", {.icon = Icon::Trash(), .variant = UiVariant::Danger})) {
+                    pendingCmd = WsCmd::DeleteVar;
+                    pendingIdx = rIdx;
+                }
+                if (rMenu.Item("Clear Workspace", {.variant = UiVariant::Danger})) {
+                    pendingCmd = WsCmd::ClearAll;
+                }
+                rMenu.Separator();
+                emitWsViewSubmenus(rMenu);
+            }
+        }
+        if (tbl.DoubleClickedRow() >= 0 && as<usize>(tbl.DoubleClickedRow()) < m_wsVars.size()) {
+            pendingCmd = WsCmd::Inspect;
+            pendingIdx = as<usize>(tbl.DoubleClickedRow());
+        }
+    }
+
+    // Header right-click menu
+    const f32 hdrH = (kWsHeaderH < tblRect.h) ? kWsHeaderH : tblRect.h;
+    const Rect hdrRect{tblRect.x, tblRect.y, tblRect.w, hdrH};
+    Response hdrRes{};
+    hdrRes.rect = hdrRect;
+    hdrRes.rightClicked = !rowRightClicked &&
+                          hdrRect.w > 1.0f &&
+                          hdrRect.h > 1.0f &&
+                          ui.IsRectHovered(tblId, hdrRect) &&
+                          ui.IsRightMouseClicked();
+    {
+        auto hdrScope = ui.IdScope("ws_hdr_menu");
+        if (auto hdrMenu = ContextMenuOnRightClick(ui, hdrRes, {.size = UiSize::Sm})) {
+            emitWsColChecks(hdrMenu);
+            hdrMenu.Separator();
+            if (auto sortSub = hdrMenu.SubMenu("Sort By")) {
+                emitWsSortItems(sortSub);
+            }
+            hdrMenu.Separator();
+            if (hdrMenu.Item("Reset Default Columns")) resetWsCols();
+        }
+    }
+
+    // Empty body right-click menu
+    const Rect bodyRect{
+        tblRect.x,
+        tblRect.y + hdrH,
+        tblRect.w,
+        (tblRect.h > hdrH) ? (tblRect.h - hdrH) : 0.0f
+    };
+    Response bodyRes{};
+    bodyRes.rect = bodyRect;
+    bodyRes.rightClicked = !rowRightClicked &&
+                           !hdrRes.rightClicked &&
+                           bodyRect.w > 1.0f &&
+                           bodyRect.h > 1.0f &&
+                           ui.IsRectHovered(tblId, bodyRect) &&
+                           ui.IsRightMouseClicked();
+    {
+        auto bgScope = ui.IdScope("ws_bg_menu");
+        if (auto bgMenu = ContextMenuOnRightClick(ui, bodyRes, {.size = UiSize::Sm})) {
+            if (bgMenu.Item("Refresh", {.icon = Icon::Refresh()})) {
+                RefreshWorkspaceVars(sess.backendId, true);
+            }
+            if (bgMenu.Item("Clear Workspace", {.icon = Icon::Trash(), .variant = UiVariant::Danger, .disabled = m_wsRawVars.empty()})) {
+                pendingCmd = WsCmd::ClearAll;
+            }
+            bgMenu.Separator();
+            emitWsViewSubmenus(bgMenu);
+        }
+    }
+
+    if (needRebuild) {
+        RebuildWorkspaceVarsView();
+        SaveUiConfig();
+    }
+
+    switch (pendingCmd) {
+        case WsCmd::Inspect:
+            if (pendingIdx < m_wsVars.size()) {
+                const auto& src = m_wsVars[pendingIdx];
+                m_wsInspectVar.name = src.name;
+                m_wsInspectVar.type_text = src.type_text;
+                m_wsInspectVar.dims_text = src.dims_text;
+                m_wsInspectVar.elem_count = src.elem_count;
+                m_wsInspectVar.byte_size = src.byte_size;
+                m_wsInspectVar.is_plottable_1d = src.is_plottable_1d;
+                m_wsInspectVar.is_plottable_2d = src.is_plottable_2d;
+                m_wsInspectVar.preview = src.preview.clone();
+                m_wsInspectVar.full_value = src.full_value.clone();
+                m_wsInspectModalOpen = true;
+            }
+            break;
+        case WsCmd::Plot1D:
+            if (pendingIdx < m_wsVars.size()) {
+                const String cmd = format("plot({}, '{}'); title('{}');", m_wsVars[pendingIdx].name.as_ref(), m_wsVars[pendingIdx].name.as_ref(), m_wsVars[pendingIdx].name.as_ref());
+                SubmitSessionLine(activeSessIdx, cmd.as_ref(), true);
+            }
+            break;
+        case WsCmd::Plot2D:
+            if (pendingIdx < m_wsVars.size()) {
+                const String cmd = format("imagesc({}); colorbar; title('{}');", m_wsVars[pendingIdx].name.as_ref(), m_wsVars[pendingIdx].name.as_ref());
+                SubmitSessionLine(activeSessIdx, cmd.as_ref(), true);
+            }
+            break;
+        case WsCmd::PrintInTerminal:
+            if (pendingIdx < m_wsVars.size()) {
+                SubmitSessionLine(activeSessIdx, m_wsVars[pendingIdx].name.as_ref(), true);
+            }
+            break;
+        case WsCmd::CopyText:
+            ui.SetClipboardText(pendingText.as_ref());
+            SetStatus("Copied to clipboard", false);
+            break;
+        case WsCmd::DeleteVar:
+            if (pendingIdx < m_wsVars.size()) {
+                const FixedString<96> vname = m_wsVars[pendingIdx].name;
+                if (m_backend.removeMSessionVar(sess.backendId, vname.as_ref())) {
+                    RefreshWorkspaceVars(sess.backendId, true);
+                    char sb[128]{};
+                    SetStatus(format_buf(sb, "Deleted variable '{}'", vname.as_ref()), false);
+                }
+            }
+            break;
+        case WsCmd::ClearAll:
+            m_backend.clearMSessionVars(sess.backendId);
+            sess.consoleBuf.AppendMuted("Workspace variables cleared.");
+            RefreshWorkspaceVars(sess.backendId, true);
+            break;
+        case WsCmd::None:
+        default:
+            break;
+    }
+}
+
+void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx) {
+    using namespace guikit;
+    if (sessIdx >= m_termSessions.size()) return;
+    auto& sess = *m_termSessions[sessIdx];
+
+    bool requestNewSession = false;
+
+    // 1. Flush Session Header Toolbar (`UiSize::Sm`, `ToolbarOverflow::AutoCompact`)
+    if (auto tb = Toolbar(ui, ToolbarOptions{
+        .style = ToolbarStyle::Header,
+        .overflow = ToolbarOverflow::AutoCompact,
+        .padding = Padding::Symmetric(6.0f, 4.0f),
+        .size = UiSize::Sm,
+    })) {
+        // Session CWD AddressBar
+        Array<AddressBarSegment> segments;
+        Array<String> segPrefixes;
+        Array<StringRef> segNames;
+        segments.push_back(AddressBarSegment{.text = "/", .icon = Icon::Folder(), .tooltip = "/"});
+        segPrefixes.push_back(String::from("/"));
+        segNames.push_back("/");
+
+        StringRef rem = sess.cwd.as_ref();
+        while (!rem.empty() && rem.front() == '/') rem.remove_prefix(1u);
+        String accum = String::from("/");
+        while (!rem.empty()) {
+            const usize sl = rem.find('/');
+            const StringRef part = (sl == kInvalidIndex) ? rem : rem.substr(0u, sl);
+            rem = (sl == kInvalidIndex) ? StringRef{} : rem.substr(sl + 1u);
+            if (part.empty()) continue;
+            accum = join_vfs_path(accum.as_ref(), part);
+            segments.push_back(AddressBarSegment{.text = part, .tooltip = accum.as_ref()});
+            segPrefixes.push_back(accum.clone());
+            segNames.push_back(part);
+        }
+
+        Array<StringRef> histRefs;
+        for (usize i = 0u; i < sess.cwdHistory.size(); ++i) {
+            histRefs.push_back(sess.cwdHistory[i].as_ref());
+        }
+        constexpr usize kBmCount = sizeof(kDefaultCommanderBookmarks) / sizeof(kDefaultCommanderBookmarks[0]);
+        for (usize b = 0u; b < kBmCount; ++b) {
+            const StringRef bm = kDefaultCommanderBookmarks[b];
+            bool seen = false;
+            for (usize i = 0u; i < histRefs.size(); ++i) {
+                if (histRefs[i] == bm) { seen = true; break; }
+            }
+            if (!seen) histRefs.push_back(bm);
+        }
+        Array<AddressBarHistoryItem> histItems;
+        histItems.reserve(histRefs.size());
+        for (usize i = 0u; i < histRefs.size(); ++i) {
+            histItems.push_back(AddressBarHistoryItem{.text = histRefs[i], .icon = Icon::Folder()});
+        }
+
+        AddressBarCallbacks addrCbs{};
+        addrCbs.onChildren = [this, &segPrefixes, &segNames](usize segIdx, Array<AddressBarEntry>& outEntries) {
+            outEntries.clear();
+            if (segIdx >= segPrefixes.size()) return;
+            Array<DeckDirEntry> children;
+            if (m_backend.listDir(segPrefixes[segIdx].as_ref(), children).is_err()) return;
+            sort_dir_entries(children);
+            const StringRef nextSeg = (segIdx + 1u < segNames.size()) ? segNames[segIdx + 1u] : StringRef{};
+            for (usize i = 0u; i < children.size(); ++i) {
+                if (!children[i].is_dir) continue;
+                AddressBarEntry ae{};
+                ae.text = String::from(children[i].name.as_ref());
+                ae.value = join_vfs_path(segPrefixes[segIdx].as_ref(), children[i].name.as_ref());
+                ae.icon = Icon::Folder();
+                ae.active = (!nextSeg.empty() && children[i].name.as_ref() == nextSeg);
+                outEntries.push_back(keel::move(ae));
+            }
+        };
+        addrCbs.onComplete = [this, &sess](StringRef query, Array<AddressBarEntry>& outCompletions) {
+            outCompletions.clear();
+            const String fullQuery = query.empty()
+                ? String::from(sess.cwd.as_ref())
+                : (query.front() == '/' ? String::from(query) : join_vfs_path(sess.cwd.as_ref(), query));
+            const StringRef qRef = fullQuery.as_ref();
+            usize lastSlash = kInvalidIndex;
+            for (usize i = 0u; i < qRef.size(); ++i) {
+                if (qRef[i] == '/') lastSlash = i;
+            }
+            const StringRef dirPart = (lastSlash == kInvalidIndex || lastSlash == 0u)
+                ? StringRef("/")
+                : qRef.substr(0u, lastSlash);
+            const StringRef prefix = (lastSlash == kInvalidIndex)
+                ? qRef
+                : qRef.substr(lastSlash + 1u);
+            Array<DeckDirEntry> items;
+            if (m_backend.listDir(dirPart, items).is_err()) return;
+            sort_dir_entries(items);
+            for (usize i = 0u; i < items.size(); ++i) {
+                if (!items[i].is_dir || !starts_with_icase(items[i].name.as_ref(), prefix)) continue;
+                const String candidate = join_vfs_path(dirPart, items[i].name.as_ref());
+                AddressBarEntry ce{};
+                ce.text = candidate.clone();
+                ce.value = candidate.clone();
+                ce.tabValue = candidate.clone();
+                if (!ce.tabValue.as_ref().ends_with("/")) ce.tabValue.push_back('/');
+                ce.suffix = String::from("DIR");
+                ce.icon = Icon::Folder();
+                outCompletions.push_back(keel::move(ce));
+            }
+        };
+
+        auto applyNewCwd = [&](StringRef targetPath) {
+            const String norm = normalize_vfs_input(sess.cwd.as_ref(), targetPath);
+            Array<DeckDirEntry> probe;
+            if (m_backend.listDir(norm.as_ref(), probe).is_err()) {
+                sess.cwdInput.assign(sess.cwd.as_ref());
+                SetStatus("Directory not found", true);
+                return;
+            }
+            m_backend.setMSessionCwd(sess.backendId, norm.as_ref());
+            sess.cwd.assign(norm.as_ref());
+            sess.cwdInput.assign(norm.as_ref());
+            RecordTerminalCwdHistory(sess, norm.as_ref());
+            if (m_uiConfigLoaded) {
+                SaveUiConfig();
+            }
+        };
+
+        const AddressBarResult addrRes = AddressBar(
+            ui,
+            sess.cwdInput,
+            segments.as_ref(),
+            histItems.as_ref(),
+            keel::move(addrCbs),
+            AddressBarOptions{
+                .placeholder = "/data",
+                .emptyChildrenText = "No subdirectories",
+                .showTrailingSeparator = true,
+                .size = UiSize::Sm,
+                .width = SizeMode::Stretch,
+            }
+        );
+        sess.isEditingCwd = addrRes.isEditing;
+        if (addrRes.clickedSegment.has_value() && *addrRes.clickedSegment < segPrefixes.size()) {
+            applyNewCwd(segPrefixes[*addrRes.clickedSegment].as_ref());
+        } else if (addrRes.childSegment.has_value() && !addrRes.selectedChildValue.empty()) {
+            applyNewCwd(addrRes.selectedChildValue);
+        } else if (addrRes.selectedHistory.has_value() && *addrRes.selectedHistory < histRefs.size()) {
+            applyNewCwd(histRefs[*addrRes.selectedHistory]);
+        } else if (addrRes.submittedText) {
+            applyNewCwd(sess.cwdInput.as_ref());
+        }
+
+        tb.Separator();
+
+        if (tb.Action(ToolButtonOptions{
+            .text = "New",
+            .icon = Icon::Plus(),
+            .tooltip = "New Isolated Terminal Session Tab",
+        }).clicked) {
+            requestNewSession = true;
+        }
+        if (tb.Action(ToolButtonOptions{
+            .icon = Icon::Refresh(),
+            .square = true,
+            .tooltip = "Reset Session (Clear Variables & Figures)",
+        }).clicked) {
+            m_backend.resetMSession(sess.backendId);
+            sess.figuresGallery.Clear();
+            sess.figuresExplorer.Clear();
+            sess.lastFigureCount = 0u;
+            sess.consoleBuf.AppendInfo("M session reset.");
+            RefreshWorkspaceVars(sess.backendId, true);
+        }
+        if (tb.Action(ToolButtonOptions{
+            .icon = Icon::Trash(),
+            .square = true,
+            .tooltip = "Clear Transcript",
+        }).clicked) {
+            sess.consoleBuf.Clear();
+        }
+    }
+
+    // 2. Interactive Syntax-Highlighted Multi-Line `guikit::Console`
+    auto isCompletePred = [this](StringRef code) -> bool {
+        return !m_backend.isMReplIncomplete(code);
+    };
+    auto consoleCtxMenu = [this, &sess](MenuScope& menu) {
+        const u8 prevFilter = sess.filterMode;
+        const bool prevWrap = sess.wordWrap;
+        menu.Separator();
+        if (auto filtSub = menu.SubMenu("Filter Output")) {
+            keel::discard(filtSub.Radio("All Entries", sess.filterMode, as<u8>(0u)));
+            keel::discard(filtSub.Radio("Commands Only", sess.filterMode, as<u8>(1u)));
+            keel::discard(filtSub.Radio("Warnings & Errors", sess.filterMode, as<u8>(2u)));
+        }
+        keel::discard(menu.Checkbox("Word Wrap", sess.wordWrap, {.keepOpen = true}));
+        if (menu.Item("Clear Command History", {.icon = Icon::Trash(), .disabled = m_replHistory.empty()})) {
+            ClearReplHistory();
+            SetStatus("Cleared REPL command history", false);
+        }
+        if ((sess.filterMode != prevFilter || sess.wordWrap != prevWrap) && m_uiConfigLoaded) {
+            SaveUiConfig();
+        }
+    };
+    u8 filterMask = kConsoleFilterAll;
+    if (sess.filterMode == 1u) {
+        filterMask = kConsoleFilterCommand;
+    } else if (sess.filterMode == 2u) {
+        filterMask = as<u8>(kConsoleFilterError | kConsoleFilterWarning);
+    }
+
     ConsoleOptions copts{};
-    copts.prompt = m_consolePendingInput.empty() ? "nk> " : "...> ";
+    copts.prompt = "m> ";
+    copts.continuationPrompt = "..> ";
+    copts.syntax = m_syntax_config();
+    copts.filterMask = filterMask;
+    copts.clickableLocations = true;
+    copts.wordWrap = sess.wordWrap;
     copts.autoEchoCommand = false;
-    copts.multilineMode = ConsoleMultilineMode::SingleLine;
-    copts.wordWrap = true;
+    copts.multilineMode = ConsoleMultilineMode::Auto;
+    copts.pasteMode = ConsolePasteMode::ExecuteCompleteBlocks;
+    copts.isInputComplete = isCompletePred;
+    copts.contextMenu = consoleCtxMenu;
+    copts.size = UiSize::Sm;
     copts.width = SizeMode::Stretch;
     copts.height = SizeMode::Stretch;
-    const auto cres = Console(ui, m_consoleBuf, copts);
-    if (cres.submitted && !cres.submittedCommand.empty()) {
-        SubmitTerminalLine(cres.submittedCommand);
+    copts.border = Border{.width = 0.0f, .radius = 0.0f};
+
+    const ConsoleResponse cres = Console(ui, sess.consoleBuf, copts);
+    if (cres.submitted && !trim_ws(cres.submittedCommand).empty()) {
+        SubmitSessionLine(sessIdx, cres.submittedCommand, true);
+    }
+    if (cres.completionRequested) {
+        Array<String> cands;
+        usize repStart = cres.completionCursor;
+        usize repEnd = cres.completionCursor;
+        m_backend.completeMSession(
+            sess.backendId, cres.completionInput, cres.completionCursor, cands, repStart, repEnd);
+        if (!cands.empty()) {
+            sess.consoleBuf.SetCompletions(cands.as_ref(), repStart, repEnd);
+        }
+    }
+    if (cres.locationClicked && !cres.clickedFile.empty()) {
+        const String targetVfs = normalize_vfs_input(sess.cwd.as_ref(), cres.clickedFile);
+        if (OpenCommanderEditor(targetVfs.as_ref(), false)) {
+            SetSection(DeckSection::Commander);
+            const usize ln = (cres.clickedLine > 0u) ? as<usize>(cres.clickedLine) : 1u;
+            const usize col = (cres.clickedColumn > 0u) ? as<usize>(cres.clickedColumn) : 1u;
+            m_editorCtrl.NavigateTo(ln, col);
+            m_editorCtrl.RequestFocus();
+        }
+    }
+
+    // 3. Flush Session StatusBar (`UiSize::Sm`)
+    if (auto sb = StatusBar(ui, StatusBarOptions{
+        .showResizeGrip = false,
+        .size = UiSize::Sm,
+    })) {
+        sb.Segment(StatusItemOptions{
+            .text = m_snap.m_available ? "m_lang VM" : "m.app pending",
+            .dotColor = m_snap.m_available ? Color{34u, 197u, 94u, 255u} : Color{245u, 158u, 11u, 255u},
+            .priority = 2,
+        });
+        sb.Separator();
+        sb.Segment(StatusItemOptions{
+            .text = sess.cwd.as_ref(),
+            .icon = Icon::Folder(),
+            .priority = 1,
+        });
+        sb.Separator();
+        char lnBuf[32]{};
+        sb.Segment(StatusItemOptions{
+            .text = format_buf(lnBuf, "{} lines", sess.consoleBuf.LineCount()),
+            .priority = 0,
+        });
+        char zmBuf[24]{};
+        if (as<i32>(cres.zoom * 100.0f + 0.5f) != 100) {
+            sb.Separator();
+            if (sb.Action(StatusItemOptions{
+                .text = format_buf(zmBuf, "{}%", as<i32>(cres.zoom * 100.0f + 0.5f)),
+                .tooltip = "Reset Zoom (100%)",
+            }).clicked) {
+                sess.consoleBuf.SetZoom(1.0f);
+            }
+        }
+        sb.Spacer();
+        sb.Segment(StatusItemOptions{
+            .text = "Tab: complete · Shift+Enter: newline",
+            .priority = -1,
+        });
+    }
+
+    if (requestNewSession) {
+        const String cwdCopy = String::from(sess.cwd.as_ref());
+        keel::discard(CreateTerminalSession(cwdCopy.as_ref()));
+    }
+}
+
+void DeckWorkbench::OpenFiguresOverviewModal(usize sessIdx) noexcept {
+    if (sessIdx >= m_termSessions.size()) return;
+    m_figuresModalOpen = true;
+    m_termSessions[sessIdx]->figuresExplorer.OpenOverview();
+}
+
+void DeckWorkbench::OpenFigureModal(usize sessIdx, i32 figId, i32 axesId) noexcept {
+    if (sessIdx >= m_termSessions.size()) return;
+    m_figuresModalOpen = true;
+    m_termSessions[sessIdx]->figuresExplorer.OpenFigure(figId, axesId);
+}
+
+void DeckWorkbench::RenderTerminalFiguresPane(guikit::Context& ui, usize activeSessIdx) {
+    using namespace guikit;
+    if (activeSessIdx >= m_termSessions.size()) return;
+    auto& sess = *m_termSessions[activeSessIdx];
+    plot::IFigureHost* host = m_backend.getMFigureHost(sess.backendId);
+    plot::IFigureHost& effectiveHost = (host != nullptr) ? *host : static_cast<plot::IFigureHost&>(m_emptyFigureHost);
+
+    plot::FiguresGalleryOptions gopts{};
+    gopts.compactLayout = true;
+    gopts.showStatusBar = false;
+    gopts.allowCloseFigure = true;
+    gopts.activeBadgeText = "gcf";
+    gopts.emptyTitle = "No open figures";
+    gopts.emptyHint = "Run plot(x, y) in Terminal or right-click a variable in Workspace";
+    gopts.onOpenFigure = [this, activeSessIdx](i32 fid) {
+        OpenFigureModal(activeSessIdx, fid, -1);
+    };
+    gopts.onOpenSubplot = [this, activeSessIdx](i32 fid, i32 aid) {
+        OpenFigureModal(activeSessIdx, fid, aid);
+    };
+    gopts.onFigureReset = [&sess](i32 fid) {
+        sess.figuresExplorer.NotifyFigureReset(fid);
+    };
+    sess.figuresGallery.Render(ui, effectiveHost, gopts);
+}
+
+void DeckWorkbench::RenderTerminalFiguresModal(guikit::Context& ui, usize activeSessIdx) {
+    using namespace guikit;
+    if (activeSessIdx >= m_termSessions.size()) return;
+    auto& sess = *m_termSessions[activeSessIdx];
+    plot::IFigureHost* host = m_backend.getMFigureHost(sess.backendId);
+    plot::IFigureHost& effectiveHost = (host != nullptr) ? *host : static_cast<plot::IFigureHost&>(m_emptyFigureHost);
+
+    const bool hasPopup = ui.GetOpenPopupId().IsValid() || ui.HasOpenTransientOverlay();
+    const bool editingText = m_figuresModalOpen && ui.WantsTextInput();
+    const bool subplotFocused = m_figuresModalOpen && sess.figuresExplorer.IsSubplotFocused();
+
+    const Vec2 vp = ui.GetLogicalViewport();
+    const f32 maxW = (vp.x > 312.0f) ? (vp.x - 32.0f) : 280.0f;
+    const f32 maxH = (vp.y > 252.0f) ? (vp.y - 32.0f) : 220.0f;
+    const f32 minW = (560.0f < maxW) ? 560.0f : maxW;
+    const f32 minH = (400.0f < maxH) ? 400.0f : maxH;
+    const f32 frameW = m_figuresModalFullscreen ? vp.x : clamp(vp.x * 0.82f, minW, maxW);
+    const f32 frameH = m_figuresModalFullscreen ? vp.y : clamp(vp.y * 0.82f, minH, maxH);
+
+    const bool wasOpen = m_figuresModalOpen;
+    ModalOptions mopts{};
+    mopts.backdropOpacity = 0.55f;
+    mopts.closeOnBackdrop = true;
+    mopts.closeOnEscape = !editingText && !hasPopup && !subplotFocused;
+    mopts.role = ModalRole::Window;
+
+    if (auto modal = Modal(ui, m_figuresModalOpen, mopts)) {
+        plot::FiguresExplorerOptions eopts{};
+        eopts.showTitleBar = true;
+        eopts.bindToWindow = false;
+        eopts.showFullscreenButton = true;
+        eopts.showCloseButton = true;
+        eopts.isFullscreen = m_figuresModalFullscreen;
+        eopts.allowCloseFigure = true;
+        eopts.rootLabel = "Figures";
+        eopts.activeBadgeText = "gcf";
+        eopts.emptyTitle = "No open figures";
+        eopts.width = AxisSize::Fixed(frameW);
+        eopts.height = AxisSize::Fixed(frameH);
+        eopts.border = m_figuresModalFullscreen
+            ? Border{.width = 0.0f, .radius = 0.0f}
+            : Border{.width = 1.0f};
+        eopts.onToggleFullscreen = [this]() {
+            m_figuresModalFullscreen = !m_figuresModalFullscreen;
+        };
+        eopts.onClose = [&modal]() {
+            modal.Close();
+        };
+        sess.figuresExplorer.Render(ui, effectiveHost, eopts);
+    }
+
+    if (editingText && !hasPopup && ui.ConsumeKey(Key::Escape)) {
+        ui.ClearFocus();
+    }
+    if (wasOpen && !m_figuresModalOpen) {
+        m_figuresModalFullscreen = false;
     }
 }
 
@@ -3347,7 +5156,10 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
         }
 
         {
-            auto body = Column(ui, ColumnOptions{.gap = 10.0f, .padding = Padding::All(14.0f), .width = SizeMode::Stretch, .height = SizeMode::Stretch});
+            const bool isFlushSection = (m_section == DeckSection::Commander || m_section == DeckSection::Terminal);
+            const f32 pad = isFlushSection ? 0.0f : 14.0f;
+            const f32 gap = isFlushSection ? 0.0f : 10.0f;
+            auto body = Column(ui, ColumnOptions{.gap = gap, .padding = Padding::All(pad), .width = SizeMode::Stretch, .height = SizeMode::Stretch});
             switch (m_section) {
                 case DeckSection::Shortcuts:  RenderShortcuts(ui); break;
                 case DeckSection::Commander:  RenderCommander(ui); break;

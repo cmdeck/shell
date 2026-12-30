@@ -3,12 +3,18 @@
 #include "cmdeck/abi/prelude.h"
 #include "guikit/context.hpp"
 #include "guikit/fields/text_area.hpp"
+#include "guikit/plot/figures_explorer.hpp"
+#include "guikit/plot/figures_gallery.hpp"
+#include "guikit/plot/i_figure_host.hpp"
+#include "guikit/plot/in_memory_figure_host.hpp"
+#include "guikit/surfaces/dock_area.hpp"
 #include "guikit/views/console.hpp"
 #include "guikit/views/table.hpp"
 #include "keel/array.h"
 #include "keel/core.h"
 #include "keel/error.h"
 #include "keel/ref.h"
+#include "keel/smart_ptr.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
 
@@ -39,6 +45,32 @@ enum class CommanderSortKey : u8 {
     DateModified = 1u,
     Type = 2u,
     Size = 3u,
+};
+
+enum class WorkspaceSortKey : u8 {
+    Name = 0u,
+    Type = 1u,
+    Size = 2u,
+    Bytes = 3u,
+};
+
+struct DeckWorkspaceVar {
+    FixedString<96> name{};
+    FixedString<64> type_text{};
+    FixedString<48> dims_text{};
+    u64 elem_count = 0u;
+    u64 byte_size = 0u;
+    bool is_plottable_1d = false;
+    bool is_plottable_2d = false;
+    String preview{};
+    String full_value{};
+};
+
+struct DeckRunResult {
+    u64 pid = 0u;
+    i32 exit_code = -1;
+    String stdout_text{};
+    String stderr_text{};
 };
 
 enum class DeckShortcutKind : u8 {
@@ -182,7 +214,7 @@ struct DeckSystemSnapshot {
     u64 ota_efi_bytes = 0u;
     bool ota_bak_present = false;
     u64 ota_bak_bytes = 0u;
-    bool nk_available = false;
+    bool m_available = false;
 
     Array<DeckDiskInfo> disks{};
     Array<DeckDriverInfo> drivers{};
@@ -207,17 +239,73 @@ public:
     [[nodiscard]] virtual Error renamePath(StringRef oldPath, StringRef newPath) = 0;
     [[nodiscard]] virtual Error copyFile(StringRef srcPath, StringRef dstPath) = 0;
 
-    // --- Execution / NumKit ---
+    // --- Execution / M Runtime ---
     [[nodiscard]] virtual bool launchApp(StringRef vfsPath, StringRef args, StringRef cwd, String& outMsg) = 0;
-    [[nodiscard]] virtual bool runNkScript(StringRef vfsPath, String& outMsg, u64& outOpenedUiAppId) = 0;
+    [[nodiscard]] virtual bool runMScript(StringRef vfsPath, String& outMsg, u64 sessionId = 1u) = 0;
     [[nodiscard]] virtual bool loadDriver(StringRef vfsPath, String& outMsg) = 0;
-    [[nodiscard]] virtual bool evalNkRepl(StringRef line, String& outText, bool& outIsError, u64& outOpenedUiAppId) = 0;
-    [[nodiscard]] virtual bool isNkReplIncomplete(StringRef code) const noexcept {
+    [[nodiscard]] virtual bool evalMRepl(StringRef line, String& outText, bool& outIsError, bool& outClearedScreen) = 0;
+    [[nodiscard]] virtual bool isMReplIncomplete(StringRef code) const noexcept {
         keel::discard(code);
         return false;
     }
-    virtual void resetNkRepl() = 0;
-    [[nodiscard]] virtual bool isNkRuntimeAvailable() const noexcept = 0;
+    virtual void resetMRepl() = 0;
+    [[nodiscard]] virtual bool isMRuntimeAvailable() const noexcept = 0;
+
+    // --- Multi-Session M Terminal, Workspace & Figures ---
+    [[nodiscard]] virtual u64 createMSession(StringRef initialCwd = "/data") {
+        keel::discard(initialCwd);
+        return 1u;
+    }
+    virtual void closeMSession(u64 sessionId) {
+        keel::discard(sessionId);
+    }
+    virtual void resetMSession(u64 sessionId) {
+        if (sessionId <= 1u) resetMRepl();
+    }
+    [[nodiscard]] virtual String getMSessionCwd(u64 sessionId) const {
+        keel::discard(sessionId);
+        return String{};
+    }
+    virtual void setMSessionCwd(u64 sessionId, StringRef vfsPath) {
+        keel::discard(sessionId);
+        keel::discard(vfsPath);
+    }
+    [[nodiscard]] virtual bool evalMSession(u64 sessionId,
+                                            StringRef line,
+                                            String& outText,
+                                            bool& outIsError,
+                                            bool& outClearedScreen) {
+        keel::discard(sessionId);
+        return evalMRepl(line, outText, outIsError, outClearedScreen);
+    }
+    virtual void listMSessionVars(u64 sessionId, Array<DeckWorkspaceVar>& out) const {
+        keel::discard(sessionId);
+        out.clear();
+    }
+    virtual bool removeMSessionVar(u64 sessionId, StringRef varName) {
+        keel::discard(sessionId);
+        keel::discard(varName);
+        return false;
+    }
+    virtual void clearMSessionVars(u64 sessionId) {
+        resetMSession(sessionId);
+    }
+    virtual void completeMSession(u64 sessionId,
+                                  StringRef input,
+                                  usize cursorByte,
+                                  Array<String>& outCandidates,
+                                  usize& outReplaceStart,
+                                  usize& outReplaceEnd) const {
+        keel::discard(sessionId);
+        keel::discard(input);
+        outCandidates.clear();
+        outReplaceStart = cursorByte;
+        outReplaceEnd = cursorByte;
+    }
+    [[nodiscard]] virtual guikit::plot::IFigureHost* getMFigureHost(u64 sessionId) noexcept {
+        keel::discard(sessionId);
+        return nullptr;
+    }
 
     // --- Running UI App Slots ---
     virtual void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const = 0;
@@ -272,6 +360,18 @@ public:
     void SetSelectedPid(u64 pid);
     void SetHardwareTab(i32 tabIdx);
     void SetSysInfoTab(i32 tabIdx) { SetHardwareTab(tabIdx); }
+    u64 CreateTerminalSession(StringRef initialCwd = "/data");
+    void CloseTerminalSession(usize idx);
+    void SetActiveTerminalSession(usize idx);
+    [[nodiscard]] usize TerminalSessionCount() const noexcept { return m_termSessions.size(); }
+    [[nodiscard]] usize ActiveTerminalSession() const noexcept { return ActiveTerminalSessionIndex(); }
+    [[nodiscard]] u32 TerminalSessionOrdinal(usize idx) const noexcept;
+    [[nodiscard]] StringRef TerminalSessionCwd(usize idx) const noexcept;
+    [[nodiscard]] StringRef TerminalSessionTitle(usize idx) const noexcept;
+    [[nodiscard]] StringRef TerminalSessionCustomTitle(usize idx) const noexcept;
+    void SetTerminalSessionTitle(usize idx, StringRef customTitle);
+    [[nodiscard]] ArrayRef<String> TerminalReplHistory() const noexcept { return m_replHistory.as_ref(); }
+    [[nodiscard]] guikit::DockLayout& TerminalDockLayout() noexcept { return m_terminalDock; }
     void SubmitTerminalLine(StringRef line);
     void SubmitConsoleLine(StringRef line) { SubmitTerminalLine(line); }
     void AppendTerminalInfo(StringRef text);
@@ -306,6 +406,9 @@ private:
     void EnsureConfigsLoaded(guikit::MainWindow* win);
     void SaveShortcuts();
     void SaveUiConfig(guikit::MainWindow* win = nullptr);
+    void SaveReplHistory();
+    void PushReplHistory(StringRef cmd);
+    void ClearReplHistory();
     void RecordPaneHistory(usize paneIdx, StringRef path);
     void RebuildCommanderPaneView(usize paneIdx, StringRef selectEntry = {});
     void ReloadCommanderPane(usize paneIdx, StringRef selectEntry = {});
@@ -330,7 +433,7 @@ private:
     [[nodiscard]] Error RemoveVfsRecursive(StringRef targetPath, bool isDir, usize depth = 0u);
     [[nodiscard]] Error MoveOrRenameVfs(StringRef srcPath, StringRef dstPath, bool isDir);
     [[nodiscard]] u64 FindRunningUiAppBySource(StringRef vfsPath) const noexcept;
-    [[nodiscard]] bool RunOrFocusNkScript(StringRef vfsPath, String& outMsg, u64& outAppId);
+    [[nodiscard]] bool RunMScript(StringRef vfsPath, String& outMsg);
     void OpenShortcutEditor(i32 editIndex, const DeckShortcut& seed);
     void HandleGlobalShortcuts(guikit::Context& ui);
     void HandleCommanderShortcuts(guikit::Context& ui);
@@ -349,6 +452,12 @@ private:
     void RenderCommanderEditor(guikit::Context& ui);
     void RenderCommanderModals(guikit::Context& ui);
     void RenderTerminal(guikit::Context& ui);
+    void RenderTerminalWorkspacePane(guikit::Context& ui, usize activeSessIdx);
+    void RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx);
+    void RenderTerminalFiguresPane(guikit::Context& ui, usize activeSessIdx);
+    void RenderTerminalFiguresModal(guikit::Context& ui, usize activeSessIdx);
+    void OpenFiguresOverviewModal(usize sessIdx) noexcept;
+    void OpenFigureModal(usize sessIdx, i32 figId, i32 axesId = -1) noexcept;
     void RenderProcesses(guikit::Context& ui);
     void RenderHardware(guikit::Context& ui);
     void RenderSettings(guikit::Context& ui, guikit::MainWindow* win);
@@ -421,8 +530,73 @@ private:
     String m_deleteTargetName{};
     bool m_deleteIsDir = false;
 
-    guikit::ConsoleBuffer m_consoleBuf{};
-    String m_consolePendingInput{};
+    struct TerminalSession {
+        u64 backendId = 0u;
+        u32 ordinal = 1u;
+        FixedString<32> panelId{};
+        FixedString<48> title{};
+        FixedString<48> customTitle{};
+        FixedString<192> cwd{"/data"};
+        String cwdInput{"/data"};
+        Array<FixedString<192>> cwdHistory{};
+        bool isEditingCwd = false;
+        u8 filterMode = 0u; // 0 = All, 1 = Commands, 2 = Problems
+        bool wordWrap = true;
+        usize lastFigureCount = 0u;
+        guikit::ConsoleBuffer consoleBuf{};
+        guikit::plot::FiguresGallery figuresGallery{1u};
+        guikit::plot::FiguresExplorer figuresExplorer{};
+    };
+
+    void EnsureDefaultTerminalLayout();
+    [[nodiscard]] u32 AllocateTerminalOrdinal() const noexcept;
+    u64 CreateTerminalSessionInternal(StringRef initialCwd,
+                                      u32 requestedOrdinal,
+                                      bool wordWrap,
+                                      u8 filterMode,
+                                      StringRef customTitle,
+                                      bool persistCfg);
+    [[nodiscard]] usize ActiveTerminalSessionIndex() const noexcept;
+    void RecordTerminalCwdHistory(TerminalSession& sess, StringRef path);
+    void SyncTerminalSessionCwd(TerminalSession& sess);
+    void SubmitSessionLine(usize sessIdx, StringRef code, bool echoCommand);
+    void RefreshWorkspaceVars(u64 sessionId, bool force = false);
+    void RebuildWorkspaceVarsView();
+
+    guikit::DockLayout m_terminalDock{};
+    bool m_terminalDockSeeded = false;
+    bool m_primaryBackendSessionUsed = false;
+    u64 m_lastSavedTermDockRev = 0u;
+    u32 m_lastSavedActiveTermOrdinal = 0u;
+    String m_loadedTermDockLayout{};
+    u32 m_loadedActiveTermOrdinal = 0u;
+    Array<UniquePtr<TerminalSession>> m_termSessions{};
+    usize m_activeTermSessIdx = 0u;
+    Array<String> m_replHistory{};
+    bool m_replHistoryLoaded = false;
+    bool m_renameTermModalOpen = false;
+    u32 m_renameTermOrdinal = 0u;
+    String m_renameTermInput{};
+
+    String m_wsFilterInput{};
+    Array<DeckWorkspaceVar> m_wsRawVars{};
+    Array<DeckWorkspaceVar> m_wsVars{};
+    u64 m_wsSyncedSessionId = 0u;
+    bool m_wsDirty = true;
+    guikit::TableViewState m_wsTableState{};
+    bool m_wsShowValue = true;
+    bool m_wsShowType = true;
+    bool m_wsShowSize = false;
+    bool m_wsShowBytes = false;
+    WorkspaceSortKey m_wsSortKey = WorkspaceSortKey::Name;
+    bool m_wsSortAsc = true;
+    u32 m_wsTableResetRev = 0u;
+    bool m_wsInspectModalOpen = false;
+    DeckWorkspaceVar m_wsInspectVar{};
+    bool m_figuresModalOpen = false;
+    bool m_figuresModalFullscreen = false;
+
+    guikit::plot::InMemoryFigureHost m_emptyFigureHost{};
 
     i32 m_processesTab = 0;
     f32 m_processesSplit = 0.58f;

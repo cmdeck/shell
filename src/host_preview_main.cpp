@@ -156,6 +156,20 @@ public:
         String host;
         return resolveSafe(vfsPath, host) && keel::fs_is_dir(host.as_ref());
     }
+    [[nodiscard]] bool queryDiskSpace(StringRef vfsPath,
+                                      u64& outTotal,
+                                      u64& outFree,
+                                      u64& outAvail) const noexcept override {
+        String host;
+        if (!resolveSafe(vfsPath, host)) return false;
+        if (auto sp = keel::fs_disk_space(host.as_ref()); sp.is_ok()) {
+            outTotal = sp->total_bytes;
+            outFree = sp->free_bytes;
+            outAvail = sp->available_bytes;
+            return true;
+        }
+        return false;
+    }
 
     [[nodiscard]] bool resolveSafe(StringRef vfsPath, String& outHost) const {
         PathBuf norm;
@@ -443,6 +457,35 @@ public:
     }
     guikit::plot::IFigureHost* getMFigureHost(u64 sessionId) noexcept override {
         return m_m ? m_m->sessionFigureHost(sessionId) : nullptr;
+    }
+    void lockMFigures(u64 sessionId) const noexcept override {
+        if (m_m) m_m->lockSessionFigures(sessionId);
+    }
+    void unlockMFigures(u64 sessionId) const noexcept override {
+        if (m_m) m_m->unlockSessionFigures(sessionId);
+    }
+    bool supportsAsyncMEval() const noexcept override { return m_m != nullptr; }
+    bool startMSessionEvalAsync(u64 sessionId, StringRef line) override {
+        return m_m ? m_m->startSessionEvalAsync(sessionId, line) : false;
+    }
+    bool startMSessionScriptAsync(u64 sessionId, StringRef vfsPath) override {
+        return m_m ? m_m->startSessionScriptAsync(sessionId, vfsPath) : false;
+    }
+    bool isMSessionBusy(u64 sessionId) const noexcept override {
+        return m_m ? m_m->isSessionBusy(sessionId) : false;
+    }
+    void cancelMSessionEval(u64 sessionId) noexcept override {
+        if (m_m) m_m->cancelSessionEval(sessionId);
+    }
+    bool pollMSessionAsync(u64 sessionId,
+                           String& outStreamChunk,
+                           bool& outClearedScreen,
+                           bool& outFinished,
+                           bool& outHadError,
+                           String& outErrorText) override {
+        return m_m
+            ? m_m->pollSessionAsync(sessionId, outStreamChunk, outClearedScreen, outFinished, outHadError, outErrorText)
+            : false;
     }
 
     bool isMRuntimeAvailable() const noexcept override { return m_m != nullptr; }

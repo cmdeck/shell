@@ -2,6 +2,7 @@
 
 #include "guikit/plot/figure_document.hpp"
 #include "guikit/plot/in_memory_figure_host.hpp"
+#include "keel/atomic.h"
 #include "keel/exception.h"
 #include "keel/format.h"
 #include "keel/fs.h"
@@ -11,6 +12,8 @@
 #include "keel/ref.h"
 #include "keel/smart_ptr.h"
 #include "keel/string.h"
+#include "keel/sync.h"
+#include "keel/thread.h"
 #include "numkit/engine/engine.hpp"
 #include "numkit/engine/plugin_loader.hpp"
 #include "numkit/linalg.hpp"
@@ -222,11 +225,13 @@ using numkit::ValueType;
 }
 
 // Thin `IFigureHost` wrapper over `InMemoryFigureHost` allowing in-place plotting mutations to
-// bump `SceneGeneration()`, plus per-axes `hold on` / `hold off` tracking.
+// bump `SceneGeneration()`, per-axes `hold on` / `hold off` tracking, and external mutex synchronization
+// between the GUI render thread and the session's background M worker thread.
 class SessionFigureHost final : public guikit::plot::IFigureHost {
 public:
     SessionFigureHost() = default;
 
+    [[nodiscard]] keel::Mutex& mutex() const noexcept { return m_figMtx; }
     [[nodiscard]] guikit::plot::InMemoryFigureHost& inner() noexcept { return m_inner; }
     [[nodiscard]] const guikit::plot::InMemoryFigureHost& inner() const noexcept { return m_inner; }
 
@@ -304,6 +309,7 @@ public:
     }
 
 private:
+    mutable keel::Mutex m_figMtx{};
     guikit::plot::InMemoryFigureHost m_inner{};
     keel::Array<keel::i32> m_holdAxesIds{};
     keel::u64 m_extraGen = 0u;
@@ -618,13 +624,20 @@ public:
     }
 
     keel::Optional<numkit::DiskSpaceInfo> diskSpace(keel::StringRef path) override {
-        if (!m_env.osProvider || !m_env.osProvider->hasCustomVfs()) {
-            const keel::String norm = normalize_vfs_path(m_env.cwd.as_ref(), path);
-            keel::String host;
-            if (resolve_sandbox_host_path(m_env.sandboxRoot.as_ref(), norm.as_ref(), host)) {
-                if (auto sp = keel::fs_disk_space(host.as_ref()); sp.is_ok()) {
-                    return numkit::DiskSpaceInfo{sp->total_bytes, sp->free_bytes, sp->available_bytes};
-                }
+        const keel::String norm = normalize_vfs_path(m_env.cwd.as_ref(), path);
+        if (m_env.osProvider && m_env.osProvider->hasCustomVfs()) {
+            keel::u64 totalB = 0u;
+            keel::u64 freeB = 0u;
+            keel::u64 availB = 0u;
+            if (m_env.osProvider->queryDiskSpace(norm.as_ref(), totalB, freeB, availB)) {
+                return numkit::DiskSpaceInfo{totalB, freeB, availB};
+            }
+            return keel::kNullOpt;
+        }
+        keel::String host;
+        if (resolve_sandbox_host_path(m_env.sandboxRoot.as_ref(), norm.as_ref(), host)) {
+            if (auto sp = keel::fs_disk_space(host.as_ref()); sp.is_ok()) {
+                return numkit::DiskSpaceInfo{sp->total_bytes, sp->free_bytes, sp->available_bytes};
             }
         }
         return keel::kNullOpt;
@@ -1358,6 +1371,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                         keel::usize nargout,
                                         keel::MutArrayRef<Value> outs,
                                         CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* docPtr = nullptr;
         if (args.size() == 1u && args[0].isNumeric() && args[0].isScalar()) {
             const keel::i32 fid = keel::as<keel::i32>(args[0].toScalar());
@@ -1399,6 +1413,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
         const keel::i32 cols = keel::max<keel::i32>(1, keel::as<keel::i32>(args[1].toScalar()));
         const keel::i32 idx = keel::clamp<keel::i32>(keel::as<keel::i32>(args[2].toScalar()), 1, rows * cols);
         const keel::String subTitle = (args.size() >= 4u && args[3].isText()) ? args[3].toString() : keel::String{};
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         auto& fig = (hp->inner().FigureCount() > 0u) ? ensure_active_figure(*hp) : hp->inner().AddFigure();
         if (fig.axes.size() == 1u && fig.axes[0].series.empty() && !fig.axes[0].posIsOuterSlot) {
             fig.axes.clear();
@@ -1419,6 +1434,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                       keel::usize,
                                       keel::MutArrayRef<Value> outs,
                                       CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
         bool nextHold = !hp->isAxesHoldOn(ax.nodeId);
@@ -1540,6 +1556,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                 throw numkit::Error(msg.as_ref(), 0, 0, fnName, "", "cmdeck:arity");
             }
 
+            keel::LockGuard<keel::Mutex> figLk(hp->mutex());
             guikit::plot::FigureDocument* fig = nullptr;
             auto& ax = prepare_axes_for_plot(*hp, fig);
             keel::i32 lastSeriesId = 0;
@@ -1689,6 +1706,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
             ? keel::as<keel::u32>(args[1].toScalar())
             : 0u;
         const keel::String lbl = (args.size() >= 3u && args[2].isText()) ? args[2].toString() : keel::String{};
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = prepare_axes_for_plot(*hp, fig);
         auto& s = ax.AddHistogramSamples(lbl.as_ref(), samples.as_ref(), bins);
@@ -1712,6 +1730,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
         keel::u32 rows = 0u;
         keel::u32 cols = 0u;
         extract_f64_matrix_row_major(args[0], rowMajor, rows, cols);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = prepare_axes_for_plot(*hp, fig);
         if (args.size() >= 2u && args[1].isText()) {
@@ -1768,6 +1787,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                 const keel::String msg = keel::format("{}: expected (Z) or (x, y, Z)", fnName);
                 throw numkit::Error(msg.as_ref(), 0, 0, fnName, "", "cmdeck:arity");
             }
+            keel::LockGuard<keel::Mutex> figLk(hp->mutex());
             guikit::plot::FigureDocument* fig = nullptr;
             auto& ax = prepare_axes_for_plot(*hp, fig);
             guikit::plot::SeriesDocument* s = nullptr;
@@ -1812,6 +1832,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
         y.resize(n);
         z.resize(n);
         const keel::String lbl = (args.size() >= 4u && args[3].isText()) ? args[3].toString() : keel::String{};
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = prepare_axes_for_plot(*hp, fig);
         auto& s = ax.AddPlot3(lbl.as_ref(), x.as_ref(), y.as_ref(), z.as_ref());
@@ -1837,6 +1858,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
         theta.resize(n);
         rho.resize(n);
         const keel::String lbl = (args.size() >= 3u && args[2].isText()) ? args[2].toString() : keel::String{};
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = prepare_axes_for_plot(*hp, fig);
         auto& s = ax.AddPolarLine(lbl.as_ref(), theta.as_ref(), rho.as_ref());
@@ -1856,6 +1878,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
         }
         keel::Array<keel::f64> vals;
         extract_f64_flat(args[0], vals);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = prepare_axes_for_plot(*hp, fig);
         ax.AddPie(vals.as_ref());
@@ -1870,9 +1893,11 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                        keel::MutArrayRef<Value> outs,
                                        CallContext&) {
         if (args.empty()) throw numkit::Error("title: expected string", 0, 0, "title", "", "cmdeck:arity");
+        const keel::String txt = require_text_arg(args[0], "title", 1u);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
-        ax.title = require_text_arg(args[0], "title", 1u);
+        ax.title = txt.clone();
         if (fig->axes.size() == 1u) {
             fig->displayTitle = ax.title.clone();
         }
@@ -1886,9 +1911,11 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                         keel::MutArrayRef<Value> outs,
                                         CallContext&) {
         if (args.empty()) throw numkit::Error("xlabel: expected string", 0, 0, "xlabel", "", "cmdeck:arity");
+        keel::String txt = require_text_arg(args[0], "xlabel", 1u);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
-        ax.xLabel = require_text_arg(args[0], "xlabel", 1u);
+        ax.xLabel = keel::move(txt);
         fig->TouchGeneration();
         hp->bumpGeneration();
         if (!outs.empty()) outs[0] = Value();
@@ -1899,9 +1926,11 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                         keel::MutArrayRef<Value> outs,
                                         CallContext&) {
         if (args.empty()) throw numkit::Error("ylabel: expected string", 0, 0, "ylabel", "", "cmdeck:arity");
+        keel::String txt = require_text_arg(args[0], "ylabel", 1u);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
-        ax.yLabel = require_text_arg(args[0], "ylabel", 1u);
+        ax.yLabel = keel::move(txt);
         fig->TouchGeneration();
         hp->bumpGeneration();
         if (!outs.empty()) outs[0] = Value();
@@ -1912,9 +1941,11 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                         keel::MutArrayRef<Value> outs,
                                         CallContext&) {
         if (args.empty()) throw numkit::Error("zlabel: expected string", 0, 0, "zlabel", "", "cmdeck:arity");
+        keel::String txt = require_text_arg(args[0], "zlabel", 1u);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
-        ax.zLabel = require_text_arg(args[0], "zlabel", 1u);
+        ax.zLabel = keel::move(txt);
         fig->TouchGeneration();
         hp->bumpGeneration();
         if (!outs.empty()) outs[0] = Value();
@@ -1924,6 +1955,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                       keel::usize,
                                       keel::MutArrayRef<Value> outs,
                                       CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
         bool majorOn = true;
@@ -1948,6 +1980,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                         keel::usize,
                                         keel::MutArrayRef<Value> outs,
                                         CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
         if (args.empty()) {
@@ -1977,6 +2010,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                           keel::usize,
                                           keel::MutArrayRef<Value> outs,
                                           CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
         bool vis = true;
@@ -1995,17 +2029,17 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                           keel::MutArrayRef<Value> outs,
                                           CallContext&) {
         if (args.empty()) throw numkit::Error("colormap: expected colormap name", 0, 0, "colormap", "", "cmdeck:arity");
+        keel::String cmap = require_text_arg(args[0], "colormap", 1u);
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
-        ax.colormapName = require_text_arg(args[0], "colormap", 1u);
+        ax.colormapName = keel::move(cmap);
         fig->TouchGeneration();
         hp->bumpGeneration();
         if (!outs.empty()) outs[0] = Value();
     });
 
     auto limBuiltin = [hp](keel::u8 axisIdx, keel::StringRef fnName, keel::ArrayRef<Value> args, keel::MutArrayRef<Value> outs) {
-        guikit::plot::FigureDocument* fig = nullptr;
-        auto& ax = ensure_active_axes(*hp, fig);
         keel::f64 lo = 0.0;
         keel::f64 hi = 1.0;
         if (args.size() == 1u) {
@@ -2024,6 +2058,9 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
             const keel::String msg = keel::format("{}: expected [min max]", fnName);
             throw numkit::Error(msg.as_ref(), 0, 0, fnName, "", "cmdeck:arity");
         }
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
+        guikit::plot::FigureDocument* fig = nullptr;
+        auto& ax = ensure_active_axes(*hp, fig);
         if (axisIdx == 0u) ax.SetXLim(lo, hi);
         else if (axisIdx == 1u) ax.SetYLim(lo, hi);
         else { ax.zLo = lo; ax.zHi = hi; ax.hasExplicitZLim = true; }
@@ -2055,6 +2092,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                       keel::usize nargout,
                                       keel::MutArrayRef<Value> outs,
                                       CallContext& ctx) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         guikit::plot::FigureDocument* fig = nullptr;
         auto& ax = ensure_active_axes(*hp, fig);
         if (args.size() == 1u) {
@@ -2100,6 +2138,7 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                      keel::usize,
                                      keel::MutArrayRef<Value> outs,
                                      CallContext&) {
+        keel::LockGuard<keel::Mutex> figLk(hp->mutex());
         if (auto* fig = hp->inner().FindFigure(-1)) {
             for (keel::usize i = 0u; i < fig->axes.size(); ++i) {
                 hp->setAxesHold(fig->axes[i].nodeId, false);
@@ -2115,15 +2154,19 @@ void install_cmdeck_plot_builtins(numkit::Engine& eng, SessionFigureHost& figHos
                                        keel::MutArrayRef<Value> outs,
                                        CallContext&) {
         if (args.empty()) {
+            keel::LockGuard<keel::Mutex> figLk(hp->mutex());
             if (auto* fig = hp->inner().FindFigure(-1)) {
                 hp->inner().CloseFigure(fig->figNodeId);
                 hp->bumpGeneration();
             }
         } else if (args[0].isText() && equals_icase(args[0].toString().as_ref(), "all")) {
+            keel::LockGuard<keel::Mutex> figLk(hp->mutex());
             hp->CloseAllFigures();
             hp->bumpGeneration();
         } else if (args[0].isNumeric() && args[0].isScalar()) {
-            hp->inner().CloseFigure(keel::as<keel::i32>(args[0].toScalar()));
+            const keel::i32 fid = keel::as<keel::i32>(args[0].toScalar());
+            keel::LockGuard<keel::Mutex> figLk(hp->mutex());
+            hp->inner().CloseFigure(fid);
             hp->bumpGeneration();
         }
         if (!outs.empty()) outs[0] = Value();
@@ -2284,11 +2327,33 @@ static constexpr keel::StringRef kTopSymbols[] = {
 } // namespace
 
 struct MSessionInstance {
+    enum class AsyncJobKind : keel::u8 {
+        None = 0u,
+        EvalLine = 1u,
+        RunScript = 2u,
+    };
+
     keel::u64 id = 0u;
     SessionEnv env{};
     numkit::Engine engine{};
     keel::String packagesHostDir{};
     keel::String scriptsHostDir{};
+
+    keel::Atomic<bool> cancelFlag{false};
+    keel::Atomic<bool> busyFlag{false};
+    mutable keel::Mutex asyncMtx{};
+    keel::CondVar asyncCv{};
+    keel::Thread workerThread{};
+    bool workerSpawned = false;
+    bool stopWorker = false;
+    AsyncJobKind pendingJob = AsyncJobKind::None;
+    keel::String pendingInput{};
+    keel::String streamChunk{};
+    bool streamClearedScreen = false;
+    bool jobFinished = false;
+    bool jobHadError = false;
+    keel::String jobErrorText{};
+    keel::String cachedCwd{"/data"};
 
     MSessionInstance(keel::u64 sessionId,
                      keel::StringRef sandboxRoot,
@@ -2301,8 +2366,23 @@ struct MSessionInstance {
         env.osProvider = &os;
         env.sandboxRoot = keel::String::from(sandboxRoot);
         env.cwd = normalize_vfs_path("/data", initialCwd);
+        cachedCwd = env.cwd.clone();
 
         configureEngine();
+    }
+
+    ~MSessionInstance() noexcept {
+        cancelFlag.store(true, keel::MemoryOrder::Release);
+        engine.requestCancel();
+        if (workerSpawned) {
+            {
+                keel::LockGuard<keel::Mutex> lk(asyncMtx);
+                stopWorker = true;
+                asyncCv.notify_all();
+            }
+            workerThread.join();
+            workerSpawned = false;
+        }
     }
 
     void configureEngine() {
@@ -2325,9 +2405,19 @@ struct MSessionInstance {
         fmt.spacing = DisplayLineSpacing::Compact;
         engine.setDisplayFormat(fmt);
 
-        SessionEnv* envPtr = &env;
-        engine.setClearScreenFunc([envPtr]() {
-            envPtr->screenClearedFlag = true;
+        MSessionInstance* self = this;
+        engine.setClearScreenFunc([self]() {
+            self->env.screenClearedFlag = true;
+            if (self->busyFlag.load(keel::MemoryOrder::Acquire)) {
+                keel::LockGuard<keel::Mutex> lk(self->asyncMtx);
+                self->streamChunk.clear();
+                self->streamClearedScreen = true;
+            }
+        });
+
+        keel::Atomic<bool>* cancelPtr = &cancelFlag;
+        engine.setCancelPollHook([cancelPtr]() -> bool {
+            return cancelPtr->load(keel::MemoryOrder::Acquire);
         });
 
         if (!packagesHostDir.empty()) {
@@ -2337,12 +2427,146 @@ struct MSessionInstance {
         engine.addPath("/data/scripts");
     }
 
+    [[nodiscard]] bool isBusy() const noexcept {
+        return busyFlag.load(keel::MemoryOrder::Acquire);
+    }
+
+    void cancelAndWaitIdle() noexcept {
+        cancelFlag.store(true, keel::MemoryOrder::Release);
+        engine.requestCancel();
+        keel::LockGuard<keel::Mutex> lk(asyncMtx);
+        while (busyFlag.load(keel::MemoryOrder::Acquire) || pendingJob != AsyncJobKind::None) {
+            asyncCv.wait(asyncMtx);
+        }
+        cancelFlag.store(false, keel::MemoryOrder::Release);
+        engine.clearCancel();
+        streamChunk.clear();
+        streamClearedScreen = false;
+        jobFinished = false;
+        jobHadError = false;
+        jobErrorText.clear();
+    }
+
+    [[nodiscard]] bool startAsyncJob(AsyncJobKind kind, keel::StringRef input) {
+        keel::LockGuard<keel::Mutex> lk(asyncMtx);
+        if (busyFlag.load(keel::MemoryOrder::Acquire) || pendingJob != AsyncJobKind::None) {
+            return false;
+        }
+        if (!workerSpawned) {
+            MSessionInstance* self = this;
+            char thName[32]{};
+            const keel::StringRef tname = keel::format_buf(thName, "m_sess_{}", id);
+            auto tr = keel::Thread::spawn([self]() { self->workerLoop(); }, tname);
+            if (tr.is_err()) {
+                return false;
+            }
+            workerThread = keel::move(tr.value());
+            workerSpawned = true;
+        }
+        cancelFlag.store(false, keel::MemoryOrder::Release);
+        engine.clearCancel();
+        streamChunk.clear();
+        streamClearedScreen = false;
+        jobFinished = false;
+        jobHadError = false;
+        jobErrorText.clear();
+        pendingInput.assign(input);
+        pendingJob = kind;
+        busyFlag.store(true, keel::MemoryOrder::Release);
+        asyncCv.notify_one();
+        return true;
+    }
+
+    void workerLoop() noexcept {
+        for (;;) {
+            AsyncJobKind kind = AsyncJobKind::None;
+            keel::String input;
+            {
+                keel::LockGuard<keel::Mutex> lk(asyncMtx);
+                while (!stopWorker && pendingJob == AsyncJobKind::None) {
+                    asyncCv.wait(asyncMtx);
+                }
+                if (stopWorker) return;
+                kind = pendingJob;
+                pendingJob = AsyncJobKind::None;
+                input = keel::move(pendingInput);
+            }
+
+            bool hadErr = false;
+            keel::String errTxt;
+            try {
+                engine.rehashFiles();
+                env.syncCwdFromEngine(engine);
+                {
+                    keel::LockGuard<keel::Mutex> lk(asyncMtx);
+                    cachedCwd = env.cwd.clone();
+                }
+                env.screenClearedFlag = false;
+
+                MSessionInstance* self = this;
+                auto prevOut = engine.swapOutputFunc([self](keel::StringRef chunk) {
+                    keel::LockGuard<keel::Mutex> lk(self->asyncMtx);
+                    self->env.screenClearedFlag = false;
+                    self->streamChunk.append(chunk);
+                });
+
+                if (kind == AsyncJobKind::EvalLine) {
+                    const auto r = engine.evalSafe(input.as_ref());
+                    if (!r.ok) {
+                        hadErr = true;
+                        errTxt = format_eval_error(r);
+                    }
+                } else if (kind == AsyncJobKind::RunScript) {
+                    const keel::String normVfs = normalize_vfs_path(env.cwd.as_ref(), input.as_ref());
+                    keel::String src;
+                    if (env.vfsReadText(normVfs.as_ref(), src).is_err()) {
+                        hadErr = true;
+                        errTxt = keel::format("Cannot read script '{}'", normVfs.as_ref());
+                    } else {
+                        const keel::StringRef vfsDir = keel::path_dirname(normVfs.as_ref());
+                        engine.pushScriptOrigin("cmdeck", vfsDir.empty() ? keel::StringRef("/data") : vfsDir, normVfs.as_ref());
+                        const auto r = engine.evalFileSourceSafe(src.as_ref(), /*suppressEntryDisplay=*/true);
+                        engine.popScriptOrigin();
+                        if (!r.ok) {
+                            hadErr = true;
+                            errTxt = format_eval_error(r);
+                        }
+                    }
+                }
+
+                engine.swapOutputFunc(keel::move(prevOut));
+                env.syncCwdFromEngine(engine);
+            } catch (const keel::Exception& ex) {
+                hadErr = true;
+                errTxt = keel::String::from(ex.what());
+            } catch (...) {
+                hadErr = true;
+                errTxt = keel::String::from("Unhandled exception during M evaluation");
+            }
+
+            {
+                keel::LockGuard<keel::Mutex> lk(asyncMtx);
+                env.screenClearedFlag = false;
+                cachedCwd = env.cwd.clone();
+                jobHadError = hadErr;
+                jobErrorText = keel::move(errTxt);
+                jobFinished = true;
+                busyFlag.store(false, keel::MemoryOrder::Release);
+                asyncCv.notify_all();
+            }
+        }
+    }
+
     void clearWorkspaceVarsOnly() {
+        cancelFlag.store(false, keel::MemoryOrder::Release);
+        engine.clearCancel();
         keel::discard(engine.evalSafe("clear;"));
     }
 
     void resetAll() {
+        cancelAndWaitIdle();
         clearWorkspaceVarsOnly();
+        keel::LockGuard<keel::Mutex> figLk(env.figureHost.mutex());
         env.figureHost.clearHoldStates();
         env.figureHost.inner().ClearAll();
         env.figureHost.bumpGeneration();
@@ -2495,6 +2719,10 @@ void MSessionHost::resetSession(keel::u64 sessionId) {
 
 String MSessionHost::getSessionCwd(keel::u64 sessionId) const {
     if (const MSessionInstance* s = m_impl->findSession(sessionId)) {
+        if (s->isBusy()) {
+            keel::LockGuard<keel::Mutex> lk(s->asyncMtx);
+            return s->cachedCwd.clone();
+        }
         const keel::StringRef ec = s->engine.cwd().as_ref();
         if (!ec.empty()) {
             return normalize_vfs_path("/data", ec);
@@ -2506,9 +2734,12 @@ String MSessionHost::getSessionCwd(keel::u64 sessionId) const {
 
 void MSessionHost::setSessionCwd(keel::u64 sessionId, keel::StringRef vfsPath) {
     if (MSessionInstance* s = m_impl->findSession(sessionId)) {
+        if (s->isBusy()) return;
         s->env.syncCwdFromEngine(s->engine);
         s->env.cwd = normalize_vfs_path(s->env.cwd.as_ref(), vfsPath);
         s->env.pushCwdToEngine(s->engine);
+        keel::LockGuard<keel::Mutex> lk(s->asyncMtx);
+        s->cachedCwd = s->env.cwd.clone();
     }
 }
 
@@ -2535,7 +2766,14 @@ bool MSessionHost::evalSessionLine(keel::u64 sessionId,
         outText.assign("No active M session");
         return false;
     }
+    if (s->isBusy()) {
+        outIsError = true;
+        outText.assign("M session is busy evaluating another command");
+        return false;
+    }
 
+    s->cancelFlag.store(false, keel::MemoryOrder::Release);
+    s->engine.clearCancel();
     s->engine.rehashFiles();
     s->env.syncCwdFromEngine(s->engine);
     s->env.screenClearedFlag = false;
@@ -2552,6 +2790,10 @@ bool MSessionHost::evalSessionLine(keel::u64 sessionId,
     const auto r = s->engine.evalSafe(line);
     s->engine.swapOutputFunc(keel::move(prevOut));
     s->env.syncCwdFromEngine(s->engine);
+    {
+        keel::LockGuard<keel::Mutex> lk(s->asyncMtx);
+        s->cachedCwd = s->env.cwd.clone();
+    }
 
     if (s->env.screenClearedFlag) {
         captured.clear();
@@ -2572,7 +2814,7 @@ bool MSessionHost::evalSessionLine(keel::u64 sessionId,
 void MSessionHost::listSessionVariables(keel::u64 sessionId, keel::Array<DeckWorkspaceVar>& out) const {
     out.clear();
     const MSessionInstance* s = m_impl->findSession(sessionId);
-    if (!s) return;
+    if (!s || s->isBusy()) return;
 
     auto& eng = const_cast<numkit::Engine&>(s->engine);
     const auto names = eng.workspaceVarNames(true);
@@ -2609,7 +2851,7 @@ void MSessionHost::listSessionVariables(keel::u64 sessionId, keel::Array<DeckWor
 
 bool MSessionHost::removeSessionVariable(keel::u64 sessionId, keel::StringRef varName) {
     MSessionInstance* s = m_impl->findSession(sessionId);
-    if (!s || varName.empty()) return false;
+    if (!s || s->isBusy() || varName.empty()) return false;
     for (keel::usize i = 0u; i < varName.size(); ++i) {
         if (!is_ident_char(varName[i])) return false;
     }
@@ -2620,6 +2862,7 @@ bool MSessionHost::removeSessionVariable(keel::u64 sessionId, keel::StringRef va
 
 void MSessionHost::clearSessionVariables(keel::u64 sessionId) {
     if (MSessionInstance* s = m_impl->findSession(sessionId)) {
+        if (s->isBusy()) return;
         s->clearWorkspaceVarsOnly();
     }
 }
@@ -2636,7 +2879,7 @@ void MSessionHost::completeSessionInput(keel::u64 sessionId,
     outReplaceEnd = cur;
 
     const MSessionInstance* s = m_impl->findSession(sessionId);
-    if (!s) return;
+    if (!s || s->isBusy()) return;
 
     auto completeVfsFragment = [&](keel::StringRef rawFrag, keel::usize fragStart) {
         const keel::usize lastSlash = rawFrag.rfind('/');
@@ -2784,11 +3027,27 @@ guikit::plot::IFigureHost* MSessionHost::sessionFigureHost(keel::u64 sessionId) 
     return nullptr;
 }
 
+void MSessionHost::lockSessionFigures(keel::u64 sessionId) const noexcept {
+    if (const MSessionInstance* s = m_impl->findSession(sessionId)) {
+        s->env.figureHost.mutex().lock();
+    }
+}
+
+void MSessionHost::unlockSessionFigures(keel::u64 sessionId) const noexcept {
+    if (const MSessionInstance* s = m_impl->findSession(sessionId)) {
+        s->env.figureHost.mutex().unlock();
+    }
+}
+
 bool MSessionHost::runScriptFile(keel::StringRef vfsPath, keel::String& outMsg, keel::u64 sessionId) {
     outMsg.clear();
     MSessionInstance* s = m_impl->findSession(sessionId);
     if (!s) {
         outMsg.assign("No active M session");
+        return false;
+    }
+    if (s->isBusy()) {
+        outMsg.assign("M session is busy evaluating another command");
         return false;
     }
 
@@ -2799,6 +3058,8 @@ bool MSessionHost::runScriptFile(keel::StringRef vfsPath, keel::String& outMsg, 
         return false;
     }
 
+    s->cancelFlag.store(false, keel::MemoryOrder::Release);
+    s->engine.clearCancel();
     s->engine.rehashFiles();
     const keel::StringRef vfsDir = keel::path_dirname(normVfs.as_ref());
     s->engine.pushScriptOrigin("cmdeck", vfsDir.empty() ? keel::StringRef("/data") : vfsDir, normVfs.as_ref());
@@ -2811,6 +3072,10 @@ bool MSessionHost::runScriptFile(keel::StringRef vfsPath, keel::String& outMsg, 
     s->engine.swapOutputFunc(keel::move(prevOut));
     s->engine.popScriptOrigin();
     s->env.syncCwdFromEngine(s->engine);
+    {
+        keel::LockGuard<keel::Mutex> lk(s->asyncMtx);
+        s->cachedCwd = s->env.cwd.clone();
+    }
 
     if (!res.ok) {
         outMsg = format_eval_error(res);
@@ -2818,6 +3083,69 @@ bool MSessionHost::runScriptFile(keel::StringRef vfsPath, keel::String& outMsg, 
     }
     outMsg = printed.empty() ? keel::String::from("Script finished (exit 0)") : keel::move(printed);
     return true;
+}
+
+bool MSessionHost::startSessionEvalAsync(keel::u64 sessionId, keel::StringRef line) {
+    MSessionInstance* s = m_impl->findSession(sessionId);
+    if (!s) return false;
+    return s->startAsyncJob(MSessionInstance::AsyncJobKind::EvalLine, line);
+}
+
+bool MSessionHost::startSessionScriptAsync(keel::u64 sessionId, keel::StringRef vfsPath) {
+    MSessionInstance* s = m_impl->findSession(sessionId);
+    if (!s) return false;
+    return s->startAsyncJob(MSessionInstance::AsyncJobKind::RunScript, vfsPath);
+}
+
+bool MSessionHost::isSessionBusy(keel::u64 sessionId) const noexcept {
+    const MSessionInstance* s = m_impl->findSession(sessionId);
+    return s ? s->isBusy() : false;
+}
+
+void MSessionHost::cancelSessionEval(keel::u64 sessionId) noexcept {
+    if (MSessionInstance* s = m_impl->findSession(sessionId)) {
+        s->cancelFlag.store(true, keel::MemoryOrder::Release);
+        s->engine.requestCancel();
+    }
+}
+
+bool MSessionHost::pollSessionAsync(keel::u64 sessionId,
+                                    keel::String& outStreamChunk,
+                                    bool& outClearedScreen,
+                                    bool& outFinished,
+                                    bool& outHadError,
+                                    keel::String& outErrorText) {
+    outStreamChunk.clear();
+    outClearedScreen = false;
+    outFinished = false;
+    outHadError = false;
+    outErrorText.clear();
+
+    MSessionInstance* s = m_impl->findSession(sessionId);
+    if (!s) return false;
+
+    keel::LockGuard<keel::Mutex> lk(s->asyncMtx);
+    bool anyActivity = false;
+    if (s->streamClearedScreen) {
+        outClearedScreen = true;
+        s->streamClearedScreen = false;
+        anyActivity = true;
+    }
+    if (!s->streamChunk.empty()) {
+        outStreamChunk = keel::move(s->streamChunk);
+        s->streamChunk.clear();
+        anyActivity = true;
+    }
+    if (s->jobFinished) {
+        outFinished = true;
+        outHadError = s->jobHadError;
+        outErrorText = keel::move(s->jobErrorText);
+        s->jobFinished = false;
+        s->jobHadError = false;
+        s->jobErrorText.clear();
+        anyActivity = true;
+    }
+    return anyActivity;
 }
 
 } // namespace cmdeck::shell

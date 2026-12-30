@@ -557,6 +557,22 @@ constexpr StringRef kDefaultCommanderBookmarks[] = {
     "/",
 };
 
+struct FigureHostLockGuard {
+    const IDeckSystemBackend& backend;
+    u64 sessionId = 0u;
+
+    FigureHostLockGuard(const IDeckSystemBackend& b, u64 sid) noexcept
+        : backend(b), sessionId(sid) {
+        backend.lockMFigures(sessionId);
+    }
+    ~FigureHostLockGuard() noexcept {
+        backend.unlockMFigures(sessionId);
+    }
+
+    FigureHostLockGuard(const FigureHostLockGuard&) = delete;
+    FigureHostLockGuard& operator=(const FigureHostLockGuard&) = delete;
+};
+
 } // namespace
 
 void BuildDefaultShortcuts(Array<DeckShortcut>& out) {
@@ -1410,12 +1426,43 @@ bool DeckWorkbench::RunMScript(StringRef vfsPath, String& outMsg) {
     const usize actIdx = ActiveTerminalSessionIndex();
     auto& sess = *m_termSessions[actIdx];
 
-    guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId);
-    const usize prevFigCount = fh ? fh->FigureCount() : 0u;
-    const u64 prevSceneGen = fh ? fh->SceneGeneration() : 0u;
+    if (m_backend.supportsAsyncMEval()) {
+        if (m_backend.isMSessionBusy(sess.backendId)) {
+            outMsg.assign("Terminal session is busy (press Stop or Ctrl+C first)");
+            return false;
+        }
+        {
+            FigureHostLockGuard figLk(m_backend, sess.backendId);
+            if (guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId)) {
+                sess.lastFigureCount = fh->FigureCount();
+                sess.lastSceneGen = fh->SceneGeneration();
+            }
+        }
+        const String echoCmd = format("run('{}')", vfsPath);
+        sess.consoleBuf.AppendCommand("m> ", echoCmd.as_ref(), guikit::UiVariant::Primary, {}, "..> ");
+        sess.runningScriptName.assign(path_basename(vfsPath));
+        if (m_backend.startMSessionScriptAsync(sess.backendId, vfsPath)) {
+            sess.consoleBuf.ScrollToBottom();
+            SetSection(DeckSection::Terminal);
+            outMsg = format("Running {}...", path_basename(vfsPath));
+            return true;
+        }
+        sess.runningScriptName.clear();
+    }
 
-    const String echoCmd = format("run('{}')", vfsPath);
-    sess.consoleBuf.AppendCommand("m> ", echoCmd.as_ref(), guikit::UiVariant::Primary, {}, "..> ");
+    guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId);
+    usize prevFigCount = 0u;
+    u64 prevSceneGen = 0u;
+    if (fh != nullptr) {
+        FigureHostLockGuard figLk(m_backend, sess.backendId);
+        prevFigCount = fh->FigureCount();
+        prevSceneGen = fh->SceneGeneration();
+    }
+
+    if (!m_backend.supportsAsyncMEval()) {
+        const String echoCmd = format("run('{}')", vfsPath);
+        sess.consoleBuf.AppendCommand("m> ", echoCmd.as_ref(), guikit::UiVariant::Primary, {}, "..> ");
+    }
 
     const bool ok = m_backend.runMScript(vfsPath, outMsg, sess.backendId);
     if (!outMsg.empty()) {
@@ -1427,13 +1474,16 @@ bool DeckWorkbench::RunMScript(StringRef vfsPath, String& outMsg) {
 
     bool plottedNewScene = false;
     if (fh != nullptr) {
+        FigureHostLockGuard figLk(m_backend, sess.backendId);
         const usize newFigCount = fh->FigureCount();
+        const u64 newSceneGen = fh->SceneGeneration();
         plottedNewScene = (newFigCount > prevFigCount) ||
-                          (newFigCount > 0u && fh->SceneGeneration() != prevSceneGen);
+                          (newFigCount > 0u && newSceneGen != prevSceneGen);
         if (plottedNewScene && m_terminalDock.IsPanelCollapsed("term_figures")) {
             keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
         }
         sess.lastFigureCount = newFigCount;
+        sess.lastSceneGen = newSceneGen;
     }
     m_wsDirty = true;
     RefreshWorkspaceVars(sess.backendId, true);
@@ -2093,6 +2143,10 @@ void DeckWorkbench::RefreshWorkspaceVars(u64 sessionId, bool force) {
     if (!force && !m_wsDirty && m_wsSyncedSessionId == sessionId) {
         return;
     }
+    if (m_backend.isMSessionBusy(sessionId)) {
+        m_wsDirty = true;
+        return;
+    }
     m_wsSyncedSessionId = sessionId;
     m_wsDirty = false;
     m_backend.listMSessionVars(sessionId, m_wsRawVars);
@@ -2143,7 +2197,76 @@ void DeckWorkbench::RebuildWorkspaceVarsView() {
     }
 }
 
-void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCommand) {
+void DeckWorkbench::PollAsyncTerminalSessions(guikit::Context& ui) {
+    if (!m_backend.supportsAsyncMEval()) return;
+
+    const usize actIdx = ActiveTerminalSessionIndex();
+    for (usize i = 0u; i < m_termSessions.size(); ++i) {
+        auto& sess = *m_termSessions[i];
+        String chunk;
+        String errTxt;
+        bool clearedScreen = false;
+        bool finished = false;
+        bool hadErr = false;
+        const bool anyAct = m_backend.pollMSessionAsync(
+            sess.backendId, chunk, clearedScreen, finished, hadErr, errTxt);
+        const bool stillBusy = m_backend.isMSessionBusy(sess.backendId);
+
+        if (clearedScreen) {
+            sess.consoleBuf.Clear();
+        }
+        if (!chunk.empty()) {
+            sess.consoleBuf.AppendStream(chunk.as_ref());
+            sess.consoleBuf.ScrollToBottom();
+        }
+
+        if (stillBusy || finished) {
+            if (guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId)) {
+                usize newFigCount = 0u;
+                u64 newSceneGen = 0u;
+                {
+                    FigureHostLockGuard figLk(m_backend, sess.backendId);
+                    newFigCount = fh->FigureCount();
+                    newSceneGen = fh->SceneGeneration();
+                }
+                const bool plottedNewScene = (newFigCount > sess.lastFigureCount) ||
+                                             (newFigCount > 0u && newSceneGen != sess.lastSceneGen);
+                if (plottedNewScene) {
+                    EnsureDefaultTerminalLayout();
+                    if (m_terminalDock.IsPanelCollapsed("term_figures")) {
+                        keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
+                    }
+                }
+                sess.lastFigureCount = newFigCount;
+                sess.lastSceneGen = newSceneGen;
+            }
+        }
+
+        if (finished) {
+            if (hadErr && !errTxt.empty()) {
+                sess.consoleBuf.AppendError(errTxt.as_ref());
+                SetStatus(errTxt.as_ref(), true);
+            } else if (!sess.runningScriptName.empty()) {
+                char sb[128]{};
+                SetStatus(format_buf(sb, "Finished {}", sess.runningScriptName.as_ref()), false);
+            }
+            sess.runningScriptName.clear();
+            sess.consoleBuf.ScrollToBottom();
+            SyncTerminalSessionCwd(sess);
+            m_wsDirty = true;
+            if (i == actIdx) {
+                RefreshWorkspaceVars(sess.backendId, true);
+            }
+            m_forceSnapshot = true;
+        }
+
+        if (anyAct || stillBusy) {
+            ui.RequestRepaint(2);
+        }
+    }
+}
+
+void DeckWorkbench::SubmitSessionLineSync(usize sessIdx, StringRef code, bool echoCommand) {
     if (sessIdx >= m_termSessions.size()) return;
     const StringRef trimmed = trim_ws(code);
     if (trimmed.empty()) return;
@@ -2173,7 +2296,13 @@ void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCo
 
     // Auto-uncollapse Figures rail when a command creates a figure!
     if (guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId)) {
-        const usize newFigCount = fh->FigureCount();
+        usize newFigCount = 0u;
+        u64 newSceneGen = 0u;
+        {
+            FigureHostLockGuard figLk(m_backend, sess.backendId);
+            newFigCount = fh->FigureCount();
+            newSceneGen = fh->SceneGeneration();
+        }
         if (newFigCount > sess.lastFigureCount) {
             EnsureDefaultTerminalLayout();
             if (m_terminalDock.IsPanelCollapsed("term_figures")) {
@@ -2181,6 +2310,7 @@ void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCo
             }
         }
         sess.lastFigureCount = newFigCount;
+        sess.lastSceneGen = newSceneGen;
     }
 
     m_wsDirty = true;
@@ -2188,10 +2318,45 @@ void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCo
     m_forceSnapshot = true;
 }
 
+void DeckWorkbench::SubmitSessionLine(usize sessIdx, StringRef code, bool echoCommand) {
+    if (sessIdx >= m_termSessions.size()) return;
+    const StringRef trimmed = trim_ws(code);
+    if (trimmed.empty()) return;
+
+    if (!m_backend.supportsAsyncMEval()) {
+        SubmitSessionLineSync(sessIdx, code, echoCommand);
+        return;
+    }
+
+    auto& sess = *m_termSessions[sessIdx];
+    if (m_backend.isMSessionBusy(sess.backendId)) {
+        SetStatus("Terminal session is busy (press Stop or Ctrl+C)", true);
+        return;
+    }
+
+    if (echoCommand) {
+        sess.consoleBuf.AppendCommand("m> ", code, guikit::UiVariant::Primary, {}, "..> ");
+        PushReplHistory(trimmed);
+    }
+
+    if (guikit::plot::IFigureHost* fh = m_backend.getMFigureHost(sess.backendId)) {
+        FigureHostLockGuard figLk(m_backend, sess.backendId);
+        sess.lastFigureCount = fh->FigureCount();
+        sess.lastSceneGen = fh->SceneGeneration();
+    }
+    sess.runningScriptName.clear();
+
+    if (!m_backend.startMSessionEvalAsync(sess.backendId, code)) {
+        SubmitSessionLineSync(sessIdx, code, false);
+        return;
+    }
+    sess.consoleBuf.ScrollToBottom();
+}
+
 void DeckWorkbench::SubmitTerminalLine(StringRef line) {
     EnsureDefaultTerminalLayout();
     const usize idx = ActiveTerminalSessionIndex();
-    SubmitSessionLine(idx, line, true);
+    SubmitSessionLineSync(idx, line, true);
 }
 
 void DeckWorkbench::AppendTerminalInfo(StringRef text) {
@@ -3501,7 +3666,11 @@ void DeckWorkbench::RenderTerminal(guikit::Context& ui) {
     RefreshWorkspaceVars(activeSess.backendId, false);
 
     plot::IFigureHost* activeFigHost = m_backend.getMFigureHost(activeSess.backendId);
-    const usize figCount = activeFigHost ? activeFigHost->FigureCount() : 0u;
+    usize figCount = 0u;
+    if (activeFigHost != nullptr) {
+        FigureHostLockGuard figLk(m_backend, activeSess.backendId);
+        figCount = activeFigHost->FigureCount();
+    }
     if (figCount > activeSess.lastFigureCount && m_terminalDock.IsPanelCollapsed("term_figures")) {
         keel::discard(m_terminalDock.SetPanelCollapsed("term_figures", false));
     }
@@ -4140,6 +4309,7 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
     using namespace guikit;
     if (sessIdx >= m_termSessions.size()) return;
     auto& sess = *m_termSessions[sessIdx];
+    const bool isBusy = m_backend.isMSessionBusy(sess.backendId);
 
     bool requestNewSession = false;
 
@@ -4286,6 +4456,17 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
 
         tb.Separator();
 
+        if (isBusy) {
+            if (tb.Action(ToolButtonOptions{
+                .text = "Stop",
+                .icon = Icon::Stop(),
+                .tooltip = "Interrupt Evaluation (Ctrl+C)",
+                .variant = UiVariant::Danger,
+            }).clicked) {
+                m_backend.cancelMSessionEval(sess.backendId);
+                SetStatus("Stopping evaluation...", false);
+            }
+        }
         if (tb.Action(ToolButtonOptions{
             .text = "New",
             .icon = Icon::Plus(),
@@ -4302,6 +4483,8 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
             sess.figuresGallery.Clear();
             sess.figuresExplorer.Clear();
             sess.lastFigureCount = 0u;
+            sess.lastSceneGen = 0u;
+            sess.runningScriptName.clear();
             sess.consoleBuf.AppendInfo("M session reset.");
             RefreshWorkspaceVars(sess.backendId, true);
         }
@@ -4348,6 +4531,8 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
     copts.continuationPrompt = "..> ";
     copts.syntax = m_syntax_config();
     copts.filterMask = filterMask;
+    copts.showPrompt = !isBusy;
+    copts.busy = isBusy;
     copts.clickableLocations = true;
     copts.wordWrap = sess.wordWrap;
     copts.autoEchoCommand = false;
@@ -4361,7 +4546,11 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
     copts.border = Border{.width = 0.0f, .radius = 0.0f};
 
     const ConsoleResponse cres = Console(ui, sess.consoleBuf, copts);
-    if (cres.submitted && !trim_ws(cres.submittedCommand).empty()) {
+    if (cres.interruptRequested && isBusy) {
+        m_backend.cancelMSessionEval(sess.backendId);
+        SetStatus("Interrupt requested (Ctrl+C)...", false);
+    }
+    if (!isBusy && cres.submitted && !trim_ws(cres.submittedCommand).empty()) {
         SubmitSessionLine(sessIdx, cres.submittedCommand, true);
     }
     if (cres.completionRequested) {
@@ -4391,8 +4580,10 @@ void DeckWorkbench::RenderTerminalSessionPane(guikit::Context& ui, usize sessIdx
         .size = UiSize::Sm,
     })) {
         sb.Segment(StatusItemOptions{
-            .text = m_snap.m_available ? "m_lang VM" : "m.app pending",
-            .dotColor = m_snap.m_available ? Color{34u, 197u, 94u, 255u} : Color{245u, 158u, 11u, 255u},
+            .text = isBusy ? "Busy (Ctrl+C to stop)" : (m_snap.m_available ? "m_lang VM" : "m.app pending"),
+            .dotColor = isBusy
+                ? Color{59u, 130u, 246u, 255u}
+                : (m_snap.m_available ? Color{34u, 197u, 94u, 255u} : Color{245u, 158u, 11u, 255u}),
             .priority = 2,
         });
         sb.Separator();
@@ -4465,6 +4656,7 @@ void DeckWorkbench::RenderTerminalFiguresPane(guikit::Context& ui, usize activeS
     gopts.onFigureReset = [&sess](i32 fid) {
         sess.figuresExplorer.NotifyFigureReset(fid);
     };
+    FigureHostLockGuard figLk(m_backend, sess.backendId);
     sess.figuresGallery.Render(ui, effectiveHost, gopts);
 }
 
@@ -4516,6 +4708,7 @@ void DeckWorkbench::RenderTerminalFiguresModal(guikit::Context& ui, usize active
         eopts.onClose = [&modal]() {
             modal.Close();
         };
+        FigureHostLockGuard figLk(m_backend, sess.backendId);
         sess.figuresExplorer.Render(ui, effectiveHost, eopts);
     }
 
@@ -5089,6 +5282,7 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
         RefreshSelectedProcessOutput();
     }
 
+    PollAsyncTerminalSessions(ui);
     HandleGlobalShortcuts(ui);
 
     // Check fullscreen UI app override

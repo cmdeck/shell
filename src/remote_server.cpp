@@ -161,8 +161,8 @@ bool ReadVfsFileAll(keel::StringRef path, keel::Array<keel::u8>& outBytes) noexc
     outBytes.resize(keel::as<keel::usize>(sz), 0u);
     keel::u64 off = 0u;
     while (off < sz) {
-        const keel::usize take = keel::min<keel::usize>(32768u, keel::as<keel::usize>(sz - off));
-        auto rr = vfs.pread(fh.value(), off, keel::MutByteRef(outBytes.data() + off, take));
+        const keel::usize rem = keel::as<keel::usize>(sz - off);
+        auto rr = vfs.pread(fh.value(), off, keel::MutByteRef(outBytes.data() + off, rem));
         if (rr.is_err() || rr.value() == 0u) {
             keel::discard(vfs.close(fh.value()));
             return false;
@@ -179,8 +179,8 @@ bool WriteVfsFileAll(keel::StringRef path, keel::ByteRef data) noexcept {
     if (fh.is_err()) return false;
     keel::u64 off = 0u;
     while (off < data.size()) {
-        const keel::usize take = keel::min<keel::usize>(32768u, data.size() - off);
-        auto wr = vfs.pwrite(fh.value(), off, keel::ByteRef(data.data() + off, take));
+        const keel::usize rem = data.size() - keel::as<keel::usize>(off);
+        auto wr = vfs.pwrite(fh.value(), off, keel::ByteRef(data.data() + off, rem));
         if (wr.is_err() || wr.value() == 0u) {
             keel::discard(vfs.close(fh.value()));
             return false;
@@ -266,6 +266,14 @@ void DeployEfiAtomic(
     keel::String bakPath = keel::String::from(dstPath);
     bakPath.append(".BAK");
 
+    const bool hadExisting = vfs.stat(dstPath).is_ok();
+    // Remove stale `.NEW` / `.BAK` before writing `.NEW` so a 48 MiB ESP only needs room for
+    // 2 images (`BOOTX64.EFI` + `BOOTX64.EFI.NEW`) during staging instead of 3 simultaneously.
+    keel::discard(vfs.remove(tmpPath.as_ref()));
+    if (hadExisting) {
+        keel::discard(vfs.remove(bakPath.as_ref()));
+    }
+
     if (!WriteVfsFileAll(tmpPath.as_ref(), keel::ByteRef(img.data(), img.size()))) {
         RemoteRpcSession::FormatErrorLine(idRaw, -32024, "Failed to write temporary .NEW EFI binary", out);
         return;
@@ -282,9 +290,7 @@ void DeployEfiAtomic(
         return;
     }
 
-    const bool hadExisting = vfs.stat(dstPath).is_ok();
     if (hadExisting) {
-        keel::discard(vfs.remove(bakPath.as_ref()));
         keel::discard(vfs.rename(dstPath, bakPath.as_ref()));
     }
     if (vfs.rename(tmpPath.as_ref(), dstPath).is_err()) {
@@ -1252,13 +1258,14 @@ void CmdeckRemoteServer::HandleFs(
             RemoteRpcSession::FormatErrorLine(idRaw, -32035, "open failed", out);
             return;
         }
-        keel::u8 buf[16384]{};
+        keel::Array<keel::u8> buf;
+        buf.resize(1024u * 1024u, 0u);
         keel::u64 off = 0u;
         keel::u32 crc = 0u;
         for (;;) {
-            auto rr = vfs.pread(fh.value(), off, keel::MutByteRef(buf, sizeof(buf)));
+            auto rr = vfs.pread(fh.value(), off, keel::MutByteRef(buf.data(), buf.size()));
             if (rr.is_err() || rr.value() == 0u) break;
-            crc = AutomationCrc32(keel::ByteRef(buf, rr.value()), crc);
+            crc = AutomationCrc32(keel::ByteRef(buf.data(), rr.value()), crc);
             off += rr.value();
         }
         keel::discard(vfs.close(fh.value()));

@@ -306,6 +306,46 @@ public:
         keel::discard(sessionId);
         return nullptr;
     }
+    virtual void lockMFigures(u64 sessionId) const noexcept {
+        keel::discard(sessionId);
+    }
+    virtual void unlockMFigures(u64 sessionId) const noexcept {
+        keel::discard(sessionId);
+    }
+    [[nodiscard]] virtual bool supportsAsyncMEval() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool startMSessionEvalAsync(u64 sessionId, StringRef line) {
+        keel::discard(sessionId);
+        keel::discard(line);
+        return false;
+    }
+    [[nodiscard]] virtual bool startMSessionScriptAsync(u64 sessionId, StringRef vfsPath) {
+        keel::discard(sessionId);
+        keel::discard(vfsPath);
+        return false;
+    }
+    [[nodiscard]] virtual bool isMSessionBusy(u64 sessionId) const noexcept {
+        keel::discard(sessionId);
+        return false;
+    }
+    virtual void cancelMSessionEval(u64 sessionId) noexcept {
+        keel::discard(sessionId);
+    }
+    [[nodiscard]] virtual bool pollMSessionAsync(u64 sessionId,
+                                                 String& outStreamChunk,
+                                                 bool& outClearedScreen,
+                                                 bool& outFinished,
+                                                 bool& outHadError,
+                                                 String& outErrorText) {
+        keel::discard(sessionId);
+        outStreamChunk.clear();
+        outClearedScreen = false;
+        outFinished = false;
+        outHadError = false;
+        outErrorText.clear();
+        return false;
+    }
 
     // --- Running UI App Slots ---
     virtual void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const = 0;
@@ -540,6 +580,8 @@ private:
         u8 filterMode = 0u; // 0 = All, 1 = Commands, 2 = Problems
         bool wordWrap = true;
         usize lastFigureCount = 0u;
+        u64 lastSceneGen = 0u;
+        FixedString<64> runningScriptName{};
         guikit::ConsoleBuffer consoleBuf{};
         guikit::plot::FiguresGallery figuresGallery{1u};
         guikit::plot::FiguresExplorer figuresExplorer{};
@@ -556,6 +598,8 @@ private:
     [[nodiscard]] usize ActiveTerminalSessionIndex() const noexcept;
     void RecordTerminalCwdHistory(TerminalSession& sess, StringRef path);
     void SyncTerminalSessionCwd(TerminalSession& sess);
+    void PollAsyncTerminalSessions(guikit::Context& ui);
+    void SubmitSessionLineSync(usize sessIdx, StringRef code, bool echoCommand);
     void SubmitSessionLine(usize sessIdx, StringRef code, bool echoCommand);
     void RefreshWorkspaceVars(u64 sessionId, bool force = false);
     void RebuildWorkspaceVarsView();

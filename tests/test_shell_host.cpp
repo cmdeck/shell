@@ -10,6 +10,7 @@
 #include "keel/exception.h"
 #include "keel/format.h"
 #include "keel/fs.h"
+#include "keel/time.h"
 
 namespace {
 
@@ -457,6 +458,40 @@ keel::i32 main() {
               "m.s2_os_rm_rf_flag");
         check(mh.evalSessionLine(s2, "rm -rf deep_already_gone", out, isErr, cleared) && !isErr,
               "m.s2_os_rm_rf_idempotent");
+
+        // Async background evaluation, streaming output, and live `cancelSessionEval` interruption of an infinite loop.
+        check(mh.startSessionEvalAsync(s2, "disp('async-hello'); async_x = 99;"), "m.s2_async_start_normal");
+        keel::String aStream;
+        keel::String aChunk;
+        keel::String aErrTxt;
+        bool aCleared = false;
+        bool aDone = false;
+        bool aErr = false;
+        for (keel::u32 spin = 0u; spin < 500u && !aDone; ++spin) {
+            keel::discard(mh.pollSessionAsync(s2, aChunk, aCleared, aDone, aErr, aErrTxt));
+            aStream.append(aChunk.as_ref());
+            if (!aDone) keel::sleep_ns(2000000ULL);
+        }
+        check(aDone && !aErr && aStream.as_ref().find("async-hello") != keel::kInvalidIndex, "m.s2_async_normal_output");
+        check(mh.evalSessionLine(s2, "async_x", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("99") != keel::kInvalidIndex,
+              "m.s2_async_var_persisted");
+
+        check(mh.startSessionEvalAsync(s2, "k_inf = 0; while true, k_inf = k_inf + 1; end"), "m.s2_async_start_infinite");
+        keel::sleep_ns(25000000ULL);
+        check(mh.isSessionBusy(s2), "m.s2_async_infinite_busy");
+        mh.cancelSessionEval(s2);
+        aDone = false;
+        aErr = false;
+        aErrTxt.clear();
+        for (keel::u32 spin = 0u; spin < 500u && !aDone; ++spin) {
+            keel::discard(mh.pollSessionAsync(s2, aChunk, aCleared, aDone, aErr, aErrTxt));
+            if (!aDone) keel::sleep_ns(2000000ULL);
+        }
+        check(aDone && aErr && !mh.isSessionBusy(s2), "m.s2_async_infinite_cancelled");
+        check(mh.evalSessionLine(s2, "k_inf > 0", out, isErr, cleared) && !isErr &&
+              out.as_ref().find("1") != keel::kInvalidIndex,
+              "m.s2_async_session_recovers_after_cancel");
 
         mh.closeSession(s2);
         keel::discard(keel::fs_remove_all(tmpDir.value().as_ref()));

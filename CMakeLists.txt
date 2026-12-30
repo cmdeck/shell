@@ -25,9 +25,12 @@ endif()
 add_library(cmdeck_shell STATIC ${CMDECK_SHELL_LIB_SOURCES})
 add_library(cmdeck::shell ALIAS cmdeck_shell)
 target_compile_features(cmdeck_shell PUBLIC cxx_std_20)
-target_include_directories(cmdeck_shell PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+target_include_directories(cmdeck_shell
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(cmdeck_shell PUBLIC guikit::core guikit::plot guikit::sw guikit::gl cmdeck::kernel)
 if(_SHELL_HWY)
@@ -38,9 +41,54 @@ if(_SHELL_HWY)
     endif()
 endif()
 
+if(TARGET numkit::m_lang AND TARGET numkit::os AND TARGET numkit::math AND TARGET numkit::str AND TARGET numkit::linalg)
+    add_library(cmdeck_shell_m STATIC src/m_session_host.cpp)
+    add_library(cmdeck::shell_m ALIAS cmdeck_shell_m)
+    target_compile_features(cmdeck_shell_m PUBLIC cxx_std_20)
+    target_include_directories(cmdeck_shell_m PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(cmdeck_shell_m PUBLIC
+        cmdeck::shell
+        numkit::m_lang
+        numkit::os
+        numkit::math
+        numkit::str
+        numkit::linalg
+    )
+    if(TARGET keel::hwinfo)
+        target_link_libraries(cmdeck_shell_m PRIVATE keel::hwinfo)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
+        target_compile_options(cmdeck_shell_m PRIVATE -fexceptions -frtti)
+    elseif(COMMAND keel_enforce_guidelines)
+        keel_enforce_guidelines(cmdeck_shell_m
+            SCOPE ALL
+            BAN_STL ON
+            BAN_RAW_INTS ALL
+            BAN_RAW_FLOATS ALL
+            BAN_ARITHMETIC_STATIC_CAST ALL
+            BAN_VOID_CAST ALL
+            ALLOW_STDEXCEPT OFF
+            ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
+            SCAN_DIRS
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/cmdeck/shell/m_session_host.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/m_session_host.cpp"
+            WARNINGS ON
+            WARNINGS_AS_ERRORS OFF
+        )
+    endif()
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
     if(COMMAND cmdeck_add_boot_image)
         set(_SHELL_EXTRA_LIBS cmdeck::shell cmdeck::drivers)
+        set(_SHELL_BOOT_DEFS "")
+        if(TARGET cmdeck_shell_m)
+            list(APPEND _SHELL_EXTRA_LIBS cmdeck::shell_m)
+            list(APPEND _SHELL_BOOT_DEFS CMDECK_SHELL_HAS_M=1)
+        endif()
         if(TARGET cmdeck_kernel_ecosystem)
             list(APPEND _SHELL_EXTRA_LIBS cmdeck_kernel_ecosystem)
         endif()
@@ -48,47 +96,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
             OUTPUT_NAME "cmdeck_os"
             SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/shell_main.cpp"
             LIBRARIES ${_SHELL_EXTRA_LIBS}
+            COMPILE_DEFINITIONS ${_SHELL_BOOT_DEFS}
         )
     endif()
 else()
-    if(TARGET numkit::m_lang AND TARGET numkit::os AND TARGET numkit::math AND TARGET numkit::str AND TARGET numkit::linalg)
-        add_library(cmdeck_shell_m STATIC src/m_session_host.cpp)
-        add_library(cmdeck::shell_m ALIAS cmdeck_shell_m)
-        target_compile_features(cmdeck_shell_m PUBLIC cxx_std_20)
-        target_include_directories(cmdeck_shell_m PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:include>
-        )
-        target_link_libraries(cmdeck_shell_m PUBLIC
-            cmdeck::shell
-            numkit::m_lang
-            numkit::os
-            numkit::math
-            numkit::str
-            numkit::linalg
-        )
-        if(TARGET keel::hwinfo)
-            target_link_libraries(cmdeck_shell_m PRIVATE keel::hwinfo)
-        endif()
-        if(COMMAND keel_enforce_guidelines)
-            keel_enforce_guidelines(cmdeck_shell_m
-                SCOPE ALL
-                BAN_STL ON
-                BAN_RAW_INTS ALL
-                BAN_RAW_FLOATS ALL
-                BAN_ARITHMETIC_STATIC_CAST ALL
-                BAN_VOID_CAST ALL
-                ALLOW_STDEXCEPT OFF
-                ALLOWED_ANGLE_PREFIXES "numkit/" "keel/"
-                SCAN_DIRS
-                    "${CMAKE_CURRENT_SOURCE_DIR}/include/cmdeck/shell/m_session_host.hpp"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/m_session_host.cpp"
-                WARNINGS ON
-                WARNINGS_AS_ERRORS OFF
-            )
-        endif()
-    endif()
-
     if(TARGET guikit::native AND TARGET cmdeck_shell_m)
         add_executable(cmdeck_shell_host src/host_preview_main.cpp)
         target_compile_features(cmdeck_shell_host PRIVATE cxx_std_20)

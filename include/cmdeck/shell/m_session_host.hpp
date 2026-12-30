@@ -28,6 +28,16 @@ public:
         keel::discard(vfsPath);
         return false;
     }
+    [[nodiscard]] virtual bool queryDiskSpace(StringRef vfsPath,
+                                              u64& outTotal,
+                                              u64& outFree,
+                                              u64& outAvail) const noexcept {
+        keel::discard(vfsPath);
+        outTotal = 0u;
+        outFree = 0u;
+        outAvail = 0u;
+        return false;
+    }
     [[nodiscard]] virtual Error listDir(StringRef vfsPath, Array<DeckDirEntry>& out) {
         keel::discard(vfsPath);
         out.clear();
@@ -154,11 +164,25 @@ public:
                               usize& outReplaceStart,
                               usize& outReplaceEnd) const;
     [[nodiscard]] guikit::plot::IFigureHost* sessionFigureHost(u64 sessionId) noexcept;
+    void lockSessionFigures(u64 sessionId) const noexcept;
+    void unlockSessionFigures(u64 sessionId) const noexcept;
 
     // Runs a `.m` script file in the active/default session (so variables & figures update live).
     [[nodiscard]] bool runScriptFile(StringRef vfsPath,
                                      String& outMsg,
                                      u64 sessionId = 1u);
+
+    // Non-blocking background evaluation & cancellation (`Ctrl+C` / `Stop`) per terminal session.
+    [[nodiscard]] bool startSessionEvalAsync(u64 sessionId, StringRef line);
+    [[nodiscard]] bool startSessionScriptAsync(u64 sessionId, StringRef vfsPath);
+    [[nodiscard]] bool isSessionBusy(u64 sessionId) const noexcept;
+    void cancelSessionEval(u64 sessionId) noexcept;
+    [[nodiscard]] bool pollSessionAsync(u64 sessionId,
+                                        String& outStreamChunk,
+                                        bool& outClearedScreen,
+                                        bool& outFinished,
+                                        bool& outHadError,
+                                        String& outErrorText);
 
     [[nodiscard]] StringRef sandboxRoot() const noexcept { return m_sandboxRoot.as_ref(); }
     [[nodiscard]] StringRef packagesDir() const noexcept { return m_packagesDir.as_ref(); }

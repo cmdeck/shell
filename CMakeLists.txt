@@ -12,14 +12,13 @@ set(CMDECK_SHELL_LIB_SOURCES
     src/wc_presenter.cpp
     src/views/chrome/deck_status_bar.cpp
     src/views/chrome/nav_rail.cpp
-    src/views/modals/commander_ops_modals.cpp
-    src/views/modals/file_editor_modal.cpp
     src/views/modals/power_modal.cpp
     src/views/modals/script_run_modal.cpp
     src/views/modals/shortcut_editor_modal.cpp
     src/views/pages/commander_page.cpp
     src/views/pages/hardware_page.cpp
     src/views/pages/ide_page.cpp
+    src/views/pages/inspector_page.cpp
     src/views/pages/processes_page.cpp
     src/views/pages/running_app_page.cpp
     src/views/pages/settings_page.cpp
@@ -48,7 +47,17 @@ target_include_directories(cmdeck_shell
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(cmdeck_shell PUBLIC guikit::core guikit::plot guikit::sw guikit::gl cmdeck::kernel)
+target_link_libraries(cmdeck_shell PUBLIC
+    guikit::core
+    guikit::plot
+    guikit::signal
+    guikit::inspector
+    guikit::sw
+    guikit::gl
+    cmdeck::inspector_core
+    cmdeck::commander_core
+    cmdeck::kernel
+)
 if(TARGET numkit::ide_core)
     target_link_libraries(cmdeck_shell PRIVATE numkit::ide_core)
     target_compile_definitions(cmdeck_shell PRIVATE CMDECK_SHELL_HAS_IDE=1)

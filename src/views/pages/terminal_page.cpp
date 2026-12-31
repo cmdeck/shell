@@ -24,6 +24,40 @@
 namespace cmdeck::shell {
 using namespace keel;
 
+namespace {
+
+inline constexpr StringRef kDefaultTerminalBookmarks[] = {
+    "/",
+    "/data",
+    "/data/scripts",
+    "/data/apps",
+    "/data/drivers",
+    "/data/numkit/packages",
+    "/boot",
+};
+
+void SortDirEntriesByName(Array<DeckDirEntry>& items) noexcept {
+    for (usize i = 1u; i < items.size(); ++i) {
+        DeckDirEntry key = keel::move(items[i]);
+        usize j = i;
+        while (j > 0u) {
+            const DeckDirEntry& prev = items[j - 1u];
+            bool before = false;
+            if (key.is_dir != prev.is_dir) {
+                before = key.is_dir;
+            } else {
+                before = (CompareAsciiIcase(key.name.as_ref(), prev.name.as_ref()) < 0);
+            }
+            if (!before) break;
+            items[j] = keel::move(items[j - 1u]);
+            --j;
+        }
+        items[j] = keel::move(key);
+    }
+}
+
+} // namespace
+
 TerminalPage::TerminalPage(IDeckSystemBackend& backend)
     : m_backend(backend) {
     keel::discard(CreateSession("/data"));
@@ -1157,7 +1191,7 @@ void TerminalPage::RenderSessionPane(
     if (sessIdx >= m_termSessions.size()) return;
     auto& sess = *m_termSessions[sessIdx];
     const bool isBusy = m_backend.isMSessionBusy(sess.backendId);
-    const auto bookmarks = DefaultCommanderBookmarks();
+    const ArrayRef<StringRef> bookmarks(kDefaultTerminalBookmarks, 7u);
 
     bool requestNewSession = false;
 
@@ -1212,7 +1246,7 @@ void TerminalPage::RenderSessionPane(
             if (segIdx >= segPrefixes.size()) return;
             Array<DeckDirEntry> children;
             if (m_backend.listDir(segPrefixes[segIdx].as_ref(), children).is_err()) return;
-            SortDirEntries(children);
+            SortDirEntriesByName(children);
             const StringRef nextSeg = (segIdx + 1u < segNames.size()) ? segNames[segIdx + 1u] : StringRef{};
             for (usize i = 0u; i < children.size(); ++i) {
                 if (!children[i].is_dir) continue;
@@ -1242,7 +1276,7 @@ void TerminalPage::RenderSessionPane(
                 : qRef.substr(lastSlash + 1u);
             Array<DeckDirEntry> items;
             if (m_backend.listDir(dirPart, items).is_err()) return;
-            SortDirEntries(items);
+            SortDirEntriesByName(items);
             for (usize i = 0u; i < items.size(); ++i) {
                 if (!items[i].is_dir || !StartsWithIcase(items[i].name.as_ref(), prefix)) continue;
                 const String candidate = JoinVfsPath(dirPart, items[i].name.as_ref());
@@ -1369,7 +1403,7 @@ void TerminalPage::RenderSessionPane(
     ConsoleOptions copts{};
     copts.prompt = "m> ";
     copts.continuationPrompt = "..> ";
-    copts.syntax = MakeMSyntaxConfig();
+    copts.syntax = SyntaxConfig::Matlab();
     copts.filterMask = filterMask;
     copts.showPrompt = !isBusy;
     copts.busy = isBusy;

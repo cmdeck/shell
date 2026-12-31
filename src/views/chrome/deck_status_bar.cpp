@@ -32,7 +32,7 @@ void DeckStatusBar::Render(
         .text = (snap.boot_mounted && snap.data_mounted) ? "/boot /data" :
                 (snap.data_mounted ? "/data" : (snap.boot_mounted ? "/boot" : "NO DISK")),
         .dotColor = (snap.boot_mounted && snap.data_mounted) ? Color::Hex(0x22C55E) : Color::Hex(0xF59E0B),
-        .tooltip = showIdeSection ? "Hardware (Alt+6)" : "Hardware (Alt+5)",
+        .tooltip = showIdeSection ? "Hardware (Alt+7)" : "Hardware (Alt+6)",
     }).clicked) {
         if (cbs.onSelectHardwareTab) cbs.onSelectHardwareTab(0);
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Hardware);
@@ -48,7 +48,7 @@ void DeckStatusBar::Render(
     sb.Separator();
     if (sb.Action(StatusItemOptions{
         .text = format_buf(buf, "Procs: {}", runningProcs),
-        .tooltip = showIdeSection ? "Processes (Alt+5)" : "Processes (Alt+4)",
+        .tooltip = showIdeSection ? "Processes (Alt+6)" : "Processes (Alt+5)",
     }).clicked) {
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Processes);
     }
@@ -56,7 +56,7 @@ void DeckStatusBar::Render(
         sb.Separator();
         if (sb.Action(StatusItemOptions{
             .text = format_buf(buf, "CPU {} C", snap.cpu_temp_c),
-            .tooltip = showIdeSection ? "Hardware (Alt+6)" : "Hardware (Alt+5)",
+            .tooltip = showIdeSection ? "Hardware (Alt+7)" : "Hardware (Alt+6)",
         }).clicked) {
             if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Hardware);
         }
@@ -69,7 +69,7 @@ void DeckStatusBar::Render(
     });
     sb.Separator();
     sb.Segment(StatusItemOptions{
-        .text = showIdeSection ? "Alt+1..6 · Alt+Tab · Ctrl+Esc" : "Alt+1..5 · Alt+Tab · Ctrl+Esc",
+        .text = showIdeSection ? "Alt+1..7 · Alt+Tab · Ctrl+Esc" : "Alt+1..6 · Alt+Tab · Ctrl+Esc",
         .priority = -2,
     });
 }

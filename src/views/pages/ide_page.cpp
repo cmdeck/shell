@@ -7,7 +7,6 @@
 #include "keel/ipc.h"
 #include "keel/string.h"
 #include "numkit/ide/ide_app.hpp"
-#include "numkit/ide/views/modals/inspector_modal.hpp"
 #endif
 
 namespace cmdeck::shell {
@@ -16,7 +15,6 @@ using namespace keel;
 struct IdePage::Impl {
 #if defined(CMDECK_SHELL_HAS_IDE)
     numkit::ide::IdeApp app{};
-    numkit::ide::InspectorModal standaloneInspector{};
     guikit::MainWindow* activeWin = nullptr;
     u64 workerId = 0u;
     bool starterConfigured = false;
@@ -158,69 +156,13 @@ bool IdePage::OpenFile(
 #endif
 }
 
-bool IdePage::IsInspectableDataFile(StringRef vfsOrHostPath) const {
-#if defined(CMDECK_SHELL_HAS_IDE)
-    if (!IsAvailable() || vfsOrHostPath.empty()) return false;
-    return m_impl->app.session().isInspectableDataFile(vfsOrHostPath);
-#else
-    keel::discard(vfsOrHostPath);
-    return false;
-#endif
-}
-
-void IdePage::OpenStandaloneInspector(
-    guikit::MainWindow* win,
-    bool dataMounted,
-    StringRef vfsOrHostPath
-) {
-#if defined(CMDECK_SHELL_HAS_IDE)
-    if (!IsAvailable() || vfsOrHostPath.empty()) return;
-    m_impl->ensureReady(m_backend, win, dataMounted);
-    const String hostPath = m_backend.resolveIdeHostPath(vfsOrHostPath);
-    m_impl->standaloneInspector.openDataFile(hostPath.as_ref());
-#else
-    keel::discard(win);
-    keel::discard(dataMounted);
-    keel::discard(vfsOrHostPath);
-#endif
-}
-
-void IdePage::RenderStandaloneInspectorModal(guikit::Context& ui, guikit::MainWindow* win, bool isIdeActiveSection) {
-#if defined(CMDECK_SHELL_HAS_IDE)
-    m_impl->activeWin = win;
-    if (!m_impl->standaloneInspector.isOpen()) return;
-    if (!isIdeActiveSection) {
-        m_impl->app.session().poll();
-        m_impl->app.session().servicePendingHostFileDialogs(ui);
-    }
-    Impl* self = m_impl.get();
-    m_impl->standaloneInspector.render(ui, m_impl->app.session(), {}, [self]() {
-        keel::discard(self->app.startEngine());
-    });
-#else
-    keel::discard(ui);
-    keel::discard(win);
-    keel::discard(isIdeActiveSection);
-#endif
-}
-
-bool IdePage::IsStandaloneInspectorOpen() const noexcept {
-#if defined(CMDECK_SHELL_HAS_IDE)
-    return m_impl && m_impl->standaloneInspector.isOpen();
-#else
-    return false;
-#endif
-}
-
 bool IdePage::IsAnyModalOpen() const noexcept {
 #if defined(CMDECK_SHELL_HAS_IDE)
     if (!m_impl) return false;
-    return m_impl->standaloneInspector.isOpen() ||
-           m_impl->app.inspectorModal().isOpen() ||
+    return m_impl->app.inspectorModal().isOpen() ||
            m_impl->app.figuresModal().isOpen() ||
            m_impl->app.filesystemModal().isOpen() ||
            m_impl->app.terminalModal().isOpen() ||
-           m_impl->app.folderPicker().IsOpen() ||
            m_impl->app.isCloseConfirmOpen();
 #else
     return false;

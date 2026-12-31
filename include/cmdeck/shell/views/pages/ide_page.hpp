@@ -32,17 +32,6 @@ public:
         keel::u32 col = 1u
     );
 
-    [[nodiscard]] bool IsInspectableDataFile(keel::StringRef vfsOrHostPath) const;
-
-    void OpenStandaloneInspector(
-        guikit::MainWindow* win,
-        bool dataMounted,
-        keel::StringRef vfsOrHostPath
-    );
-
-    void RenderStandaloneInspectorModal(guikit::Context& ui, guikit::MainWindow* win, bool isIdeActiveSection);
-
-    [[nodiscard]] bool IsStandaloneInspectorOpen() const noexcept;
     [[nodiscard]] bool IsAnyModalOpen() const noexcept;
 
 private:

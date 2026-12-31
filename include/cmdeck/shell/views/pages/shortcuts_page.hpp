@@ -17,6 +17,7 @@ struct ShortcutsPageCallbacks {
     keel::Function<void(keel::StringRef msg, bool isError)> onStatus{};
     keel::Function<void(DeckSection)> onSelectSection{};
     keel::Function<void(keel::StringRef folderPath)> onOpenFolderInCommander{};
+    keel::Function<void(keel::StringRef filePath)> onOpenInInspector{};
     keel::Function<void(keel::StringRef scriptPath)> onRunScript{};
     keel::Function<void()> onForceSnapshot{};
 };

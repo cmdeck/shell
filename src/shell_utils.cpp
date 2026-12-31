@@ -40,48 +40,6 @@ namespace {
     return (c >= 'A' && c <= 'Z') ? as<char>(c + ('a' - 'A')) : c;
 }
 
-[[nodiscard]] bool compare_dir_entries(
-    const DeckDirEntry& a,
-    const DeckDirEntry& b,
-    CommanderSortKey sortKey,
-    bool sortAsc
-) noexcept {
-    if (a.is_dir != b.is_dir) {
-        return a.is_dir;
-    }
-    i32 cmp = 0;
-    switch (sortKey) {
-        case CommanderSortKey::DateModified:
-            if (a.mtime_ns != b.mtime_ns) {
-                cmp = (a.mtime_ns < b.mtime_ns) ? -1 : 1;
-            }
-            break;
-        case CommanderSortKey::Type:
-            if (!a.is_dir) {
-                cmp = CompareAsciiIcase(ClassifyDirEntryKind(a), ClassifyDirEntryKind(b));
-                if (cmp == 0) {
-                    cmp = CompareAsciiIcase(path_extension(a.name.as_ref()), path_extension(b.name.as_ref()));
-                }
-            }
-            break;
-        case CommanderSortKey::Size:
-            if (!a.is_dir && a.size != b.size) {
-                cmp = (a.size < b.size) ? -1 : 1;
-            }
-            break;
-        case CommanderSortKey::Name:
-        default:
-            break;
-    }
-    if (cmp == 0) {
-        cmp = CompareAsciiIcase(a.name.as_ref(), b.name.as_ref());
-        if (cmp == 0 && a.name.as_ref() != b.name.as_ref()) {
-            cmp = (a.name.as_ref() < b.name.as_ref()) ? -1 : 1;
-        }
-    }
-    return sortAsc ? (cmp < 0) : (cmp > 0);
-}
-
 [[nodiscard]] bool compare_ws_vars(
     const DeckWorkspaceVar& a,
     const DeckWorkspaceVar& b,
@@ -243,22 +201,6 @@ String NormalizeVfsInput(StringRef baseDir, StringRef rawInput) {
     return JoinVfsPath(baseDir, t);
 }
 
-ArrayRef<StringRef> DefaultCommanderBookmarks() noexcept {
-    static constexpr StringRef kBookmarks[] = {
-        "/data",
-        "/data/apps",
-        "/data/scripts",
-        "/data/drivers",
-        "/data/m/packages",
-        "/data/etc",
-        "/data/logs",
-        "/boot",
-        "/boot/EFI/BOOT",
-        "/",
-    };
-    return ArrayRef<StringRef>(kBookmarks, sizeof(kBookmarks) / sizeof(kBookmarks[0]));
-}
-
 StringRef FormatBytesShort(u64 bytes, char* buf, usize cap) noexcept {
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
         const u64 whole = bytes / (1024ULL * 1024ULL * 1024ULL);
@@ -354,75 +296,6 @@ bool ContainsIcase(StringRef haystack, StringRef needle) noexcept {
     return false;
 }
 
-bool IsHiddenEntryName(StringRef name) noexcept {
-    return !name.empty() && name.front() == '.';
-}
-
-StringRef ClassifyDirEntryKind(const DeckDirEntry& e) noexcept {
-    if (e.is_dir) return "DIR";
-    if (is_app_path(e.name.as_ref())) return "APP";
-    if (is_m_script_path(e.name.as_ref())) return "M";
-    if (is_drv_path(e.name.as_ref())) return "DRV";
-    const StringRef ext = path_extension(e.name.as_ref());
-    if (ext == ".efi" || ext == ".EFI") return "EFI";
-    if (ext == ".bak" || ext == ".BAK") return "BAK";
-    if (ext == ".log" || ext == ".txt" || ext == ".cfg" || ext == ".json" || ext == ".md") return "TXT";
-    return "FILE";
-}
-
-void SortDirEntries(Array<DeckDirEntry>& entries, CommanderSortKey sortKey, bool sortAsc) noexcept {
-    for (usize i = 1u; i < entries.size(); ++i) {
-        DeckDirEntry cur = entries[i];
-        usize j = i;
-        while (j > 0u && compare_dir_entries(cur, entries[j - 1u], sortKey, sortAsc)) {
-            entries[j] = entries[j - 1u];
-            --j;
-        }
-        entries[j] = cur;
-    }
-}
-
-StringRef CommanderSortKeyToCfg(CommanderSortKey k) noexcept {
-    switch (k) {
-        case CommanderSortKey::DateModified: return "date";
-        case CommanderSortKey::Type:         return "type";
-        case CommanderSortKey::Size:         return "size";
-        case CommanderSortKey::Name:
-        default:                             return "name";
-    }
-}
-
-CommanderSortKey ParseCommanderSortKeyCfg(StringRef s) noexcept {
-    if (s == "date") return CommanderSortKey::DateModified;
-    if (s == "type") return CommanderSortKey::Type;
-    if (s == "size") return CommanderSortKey::Size;
-    return CommanderSortKey::Name;
-}
-
-void ClampHiddenCommanderSortKey(
-    bool showDateModified,
-    bool showType,
-    bool showSize,
-    CommanderSortKey& sortKey
-) noexcept {
-    if ((sortKey == CommanderSortKey::DateModified && !showDateModified) ||
-        (sortKey == CommanderSortKey::Type && !showType) ||
-        (sortKey == CommanderSortKey::Size && !showSize)) {
-        sortKey = CommanderSortKey::Name;
-    }
-}
-
-void EnsureCommanderSortColumnVisible(
-    CommanderSortKey sortKey,
-    bool& showDateModified,
-    bool& showType,
-    bool& showSize
-) noexcept {
-    if (sortKey == CommanderSortKey::DateModified) showDateModified = true;
-    else if (sortKey == CommanderSortKey::Type) showType = true;
-    else if (sortKey == CommanderSortKey::Size) showSize = true;
-}
-
 StringRef WorkspaceSortKeyToCfg(WorkspaceSortKey k) noexcept {
     switch (k) {
         case WorkspaceSortKey::Type:  return "type";
@@ -474,110 +347,6 @@ void SortWorkspaceVars(Array<DeckWorkspaceVar>& vars, WorkspaceSortKey sortKey, 
         }
         vars[j] = keel::move(cur);
     }
-}
-
-guikit::SyntaxConfig MakeMSyntaxConfig() noexcept {
-    static constexpr StringRef kMBuiltins[] = {
-        "pwd", "cd", "ls", "dir", "cat", "type", "writefile", "mkdir", "rm", "rmdir",
-        "cp", "copyfile", "mv", "movefile", "uname", "uptime", "uptimems", "cputemp",
-        "mem", "disks", "lsusb", "lspci", "lsdrv", "loaddrv", "ps", "spawn", "run",
-        "kill", "net", "setip", "bootnext", "armbootnext", "clearbootnext", "dmesg",
-        "reboot", "boothost", "poweroff", "lscpu",
-        "figure", "subplot", "hold", "plot", "scatter", "bar", "stem", "stairs", "area",
-        "histogram", "hist", "imagesc", "heatmap", "contour", "contourf", "surf", "mesh",
-        "plot3", "polarplot", "pie", "title", "xlabel", "ylabel", "zlabel",
-        "xlim", "ylim", "zlim", "view", "grid", "legend", "colorbar", "colormap", "clf", "close",
-        "who", "whos", "clear", "clc", "help", "which", "exist", "format",
-        "disp", "fprintf", "sprintf", "eval", "feval", "isempty", "isnan", "isinf",
-        "linspace", "logspace", "meshgrid", "zeros", "ones", "eye", "rand", "randn",
-        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log10",
-        "sqrt", "abs", "round", "floor", "ceil", "mod", "rem", "sum", "mean", "std",
-        "min", "max", "diff", "cumsum", "reshape", "transpose", "length", "numel", "size",
-        "inv", "det", "eig", "svd", "lu", "qr", "chol", "norm", "rank", "poly", "roots",
-        "interp1", "integral", "strcmp", "strcmpi", "contains", "split", "join", "replace",
-        "num2str", "int2str", "dec2hex", "hex2dec", "pi", "inf", "nan", "eps", "ans"
-    };
-    guikit::SyntaxConfig sc = guikit::SyntaxConfig::Matlab();
-    sc.languageName = "M";
-    sc.builtins = ArrayRef<StringRef>(kMBuiltins, sizeof(kMBuiltins) / sizeof(kMBuiltins[0]));
-    return sc;
-}
-
-Optional<guikit::SyntaxConfig> SyntaxForVfsPath(StringRef vfsPath) noexcept {
-    const StringRef ext = path_extension(vfsPath);
-    if (ext == ".m" || ext == ".M") {
-        return MakeMSyntaxConfig();
-    }
-    if (ext == ".json") {
-        return guikit::SyntaxConfig::Json();
-    }
-    if (ext == ".cpp" || ext == ".hpp" || ext == ".h" || ext == ".c") {
-        return guikit::SyntaxConfig::Cpp();
-    }
-    if (ext == ".cfg" || ext == ".conf" || ext == ".ini") {
-        guikit::SyntaxConfig sc{};
-        sc.enabled = true;
-        sc.languageName = "Config";
-        sc.lineComment = "#";
-        sc.blockCommentStart = {};
-        sc.blockCommentEnd = {};
-        sc.preprocessorPrefix = '\0';
-        return sc;
-    }
-    return kNullOpt;
-}
-
-Error CopyVfsRecursive(IDeckSystemBackend& backend, StringRef srcPath, StringRef dstPath, usize depth) {
-    if (depth > 16u || srcPath.empty() || dstPath.empty()) {
-        return Error{ErrorCode::InvalidArgument, 0};
-    }
-    if (dstPath == srcPath ||
-        (dstPath.starts_with(srcPath) && dstPath.size() > srcPath.size() && dstPath[srcPath.size()] == '/')) {
-        return Error{ErrorCode::InvalidArgument, 0};
-    }
-    Array<DeckDirEntry> children;
-    if (backend.listDir(srcPath, children).is_ok()) {
-        const Error me = backend.makeDir(dstPath);
-        if (me.is_err()) return me;
-        for (usize i = 0u; i < children.size(); ++i) {
-            const String cs = JoinVfsPath(srcPath, children[i].name.as_ref());
-            const String cd = JoinVfsPath(dstPath, children[i].name.as_ref());
-            const Error ce = CopyVfsRecursive(backend, cs.as_ref(), cd.as_ref(), depth + 1u);
-            if (ce.is_err()) return ce;
-        }
-        return Error::ok();
-    }
-    return backend.copyFile(srcPath, dstPath);
-}
-
-Error RemoveVfsRecursive(IDeckSystemBackend& backend, StringRef targetPath, bool isDir, usize depth) {
-    if (depth > 16u || targetPath.empty() || targetPath == "/" || targetPath == "/data" || targetPath == "/boot") {
-        return Error{ErrorCode::InvalidArgument, 0};
-    }
-    if (isDir) {
-        Array<DeckDirEntry> children;
-        if (backend.listDir(targetPath, children).is_ok()) {
-            for (usize i = 0u; i < children.size(); ++i) {
-                const String cp = JoinVfsPath(targetPath, children[i].name.as_ref());
-                const Error ce = RemoveVfsRecursive(backend, cp.as_ref(), children[i].is_dir, depth + 1u);
-                if (ce.is_err()) return ce;
-            }
-        }
-    }
-    return backend.removePath(targetPath);
-}
-
-Error MoveOrRenameVfs(IDeckSystemBackend& backend, StringRef srcPath, StringRef dstPath, bool isDir) {
-    if (srcPath.empty() || dstPath.empty()) return Error{ErrorCode::InvalidArgument, 0};
-    if (srcPath == dstPath) return Error::ok();
-    if (isDir && dstPath.starts_with(srcPath) && dstPath.size() > srcPath.size() && dstPath[srcPath.size()] == '/') {
-        return Error{ErrorCode::InvalidArgument, 0};
-    }
-    const Error re = backend.renamePath(srcPath, dstPath);
-    if (re.is_ok()) return Error::ok();
-    const Error ce = CopyVfsRecursive(backend, srcPath, dstPath);
-    if (ce.is_err()) return ce;
-    return RemoveVfsRecursive(backend, srcPath, isDir);
 }
 
 void BuildDefaultShortcuts(Array<DeckShortcut>& out) {

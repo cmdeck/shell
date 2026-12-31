@@ -37,11 +37,18 @@ void NavRail::Render(
     }).changed) {
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Commander);
     }
+    if (bar.Option(sec, DeckSection::Inspector, ActivityBarItem{
+        .icon = Icon::Eye(),
+        .text = "Inspector",
+        .tooltip = "Data & Media Inspector (Alt+3)",
+    }).changed) {
+        if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Inspector);
+    }
     if (showIdeSection) {
         if (bar.Option(sec, DeckSection::Ide, ActivityBarItem{
             .icon = Icon::Edit(),
             .text = "IDE",
-            .tooltip = "NumKit IDE (Alt+3)",
+            .tooltip = "NumKit IDE (Alt+4)",
         }).changed) {
             if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Ide);
         }
@@ -49,14 +56,14 @@ void NavRail::Render(
     if (bar.Option(sec, DeckSection::Terminal, ActivityBarItem{
         .icon = Icon::RunSection(),
         .text = "Terminal",
-        .tooltip = showIdeSection ? "Terminal (Alt+4)" : "Terminal (Alt+3)",
+        .tooltip = showIdeSection ? "Terminal (Alt+5)" : "Terminal (Alt+4)",
     }).changed) {
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Terminal);
     }
     if (bar.Option(sec, DeckSection::Processes, ActivityBarItem{
         .icon = Icon::LineChart(),
         .text = "Processes",
-        .tooltip = showIdeSection ? "Processes (Alt+5)" : "Processes (Alt+4)",
+        .tooltip = showIdeSection ? "Processes (Alt+6)" : "Processes (Alt+5)",
         .badge = procBadge,
     }).changed) {
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Processes);
@@ -64,7 +71,7 @@ void NavRail::Render(
     if (bar.Option(sec, DeckSection::Hardware, ActivityBarItem{
         .icon = Icon::Info(),
         .text = "Hardware",
-        .tooltip = showIdeSection ? "Hardware (Alt+6)" : "Hardware (Alt+5)",
+        .tooltip = showIdeSection ? "Hardware (Alt+7)" : "Hardware (Alt+6)",
     }).changed) {
         if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Hardware);
     }

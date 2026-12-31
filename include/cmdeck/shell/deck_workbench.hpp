@@ -10,6 +10,7 @@
 #include "cmdeck/shell/views/pages/commander_page.hpp"
 #include "cmdeck/shell/views/pages/hardware_page.hpp"
 #include "cmdeck/shell/views/pages/ide_page.hpp"
+#include "cmdeck/shell/views/pages/inspector_page.hpp"
 #include "cmdeck/shell/views/pages/processes_page.hpp"
 #include "cmdeck/shell/views/pages/running_app_page.hpp"
 #include "cmdeck/shell/views/pages/settings_page.hpp"
@@ -45,6 +46,10 @@ public:
     void SetCommanderQuickView(bool enabled);
     [[nodiscard]] bool OpenCommanderViewer(keel::StringRef vfsPath);
     [[nodiscard]] bool OpenCommanderEditor(keel::StringRef vfsPath, bool allowCreateNew = false);
+    void OpenCommanderInspector(keel::StringRef vfsPath);
+    void OpenFileInInspector(keel::StringRef vfsPath, bool splitCompare = false);
+    [[nodiscard]] InspectorPage& Inspector() noexcept { return m_inspectorPage; }
+    [[nodiscard]] const InspectorPage& Inspector() const noexcept { return m_inspectorPage; }
     [[nodiscard]] bool OpenFileInIde(keel::StringRef vfsPath, keel::u32 line = 0u, keel::u32 col = 1u);
     [[nodiscard]] bool IsIdeAvailable() const noexcept { return m_idePage.IsAvailable(); }
     [[nodiscard]] bool RunScriptInModal(keel::StringRef vfsPath);
@@ -104,7 +109,8 @@ private:
     ScriptRunModal m_scriptRunModal;
 
     ShortcutsPage m_shortcutsPage{};
-    CommanderPage m_commanderPage{};
+    CommanderPage m_commanderPage;
+    InspectorPage m_inspectorPage;
     IdePage m_idePage;
     TerminalPage m_terminalPage;
     ProcessesPage m_processesPage{};

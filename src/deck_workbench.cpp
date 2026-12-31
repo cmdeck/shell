@@ -14,6 +14,8 @@ constexpr u64 kSnapshotIntervalMs = 250u;
 DeckWorkbench::DeckWorkbench(IDeckSystemBackend& backend)
     : m_backend(backend)
     , m_scriptRunModal(backend)
+    , m_commanderPage(backend)
+    , m_inspectorPage(backend)
     , m_idePage(backend)
     , m_terminalPage(backend) {
     m_terminalPage.SetSaveUiConfigHook([this]() { SaveUiConfig(); });
@@ -65,6 +67,17 @@ bool DeckWorkbench::OpenCommanderEditor(StringRef vfsPath, bool allowCreateNew) 
     });
     if (ok) SetSection(DeckSection::Commander);
     return ok;
+}
+
+void DeckWorkbench::OpenCommanderInspector(StringRef vfsPath) {
+    m_commanderPage.OpenInspector(vfsPath);
+    SetSection(DeckSection::Commander);
+}
+
+void DeckWorkbench::OpenFileInInspector(StringRef vfsPath, bool splitCompare) {
+    m_commanderPage.CloseSubView();
+    m_inspectorPage.OpenFile(m_snap.data_mounted, vfsPath, splitCompare);
+    SetSection(DeckSection::Inspector);
 }
 
 bool DeckWorkbench::OpenFileInIde(StringRef vfsPath, u32 line, u32 col) {
@@ -215,6 +228,9 @@ void DeckWorkbench::LaunchShortcutAt(usize idx) {
             m_commanderPage.SetPanePath(m_backend, m_commanderPage.ActivePaneIndex(), folderPath);
             SetSection(DeckSection::Commander);
         },
+        .onOpenInInspector = [&](StringRef filePath) {
+            OpenFileInInspector(filePath, false);
+        },
         .onRunScript = [&](StringRef scriptPath) { RunScriptAction(nullptr, scriptPath); },
         .onForceSnapshot = [&]() { m_forceSnapshot = true; },
     });
@@ -226,7 +242,7 @@ void DeckWorkbench::RefreshAll(guikit::MainWindow* win) {
     m_forceSnapshot = false;
     SyncRunningAppsList();
     EnsureConfigsLoaded(win);
-    m_commanderPage.ReloadDirtyPanes(m_backend);
+    m_commanderPage.ReloadDirtyPanes(m_backend, m_snap.data_mounted);
     m_settingsPage.OnSnapshotRefreshed(m_snap);
     if (m_section == DeckSection::Processes) {
         m_processesPage.OnSnapshotRefreshed(m_backend, m_snap);
@@ -274,15 +290,16 @@ void DeckWorkbench::HandleGlobalShortcuts(guikit::Context& ui) {
     if (mods.alt && !mods.ctrl && !mods.shift) {
         if (ui.IsKeyPressed(guikit::Key::Digit1)) { SetSection(DeckSection::Shortcuts); return; }
         if (ui.IsKeyPressed(guikit::Key::Digit2)) { SetSection(DeckSection::Commander); return; }
+        if (ui.IsKeyPressed(guikit::Key::Digit3)) { SetSection(DeckSection::Inspector); return; }
         if (hasIde) {
-            if (ui.IsKeyPressed(guikit::Key::Digit3)) { SetSection(DeckSection::Ide); return; }
+            if (ui.IsKeyPressed(guikit::Key::Digit4)) { SetSection(DeckSection::Ide); return; }
+            if (ui.IsKeyPressed(guikit::Key::Digit5)) { SetSection(DeckSection::Terminal); return; }
+            if (ui.IsKeyPressed(guikit::Key::Digit6)) { SetSection(DeckSection::Processes); return; }
+            if (ui.IsKeyPressed(guikit::Key::Digit7)) { SetSection(DeckSection::Hardware); return; }
+        } else {
             if (ui.IsKeyPressed(guikit::Key::Digit4)) { SetSection(DeckSection::Terminal); return; }
             if (ui.IsKeyPressed(guikit::Key::Digit5)) { SetSection(DeckSection::Processes); return; }
             if (ui.IsKeyPressed(guikit::Key::Digit6)) { SetSection(DeckSection::Hardware); return; }
-        } else {
-            if (ui.IsKeyPressed(guikit::Key::Digit3)) { SetSection(DeckSection::Terminal); return; }
-            if (ui.IsKeyPressed(guikit::Key::Digit4)) { SetSection(DeckSection::Processes); return; }
-            if (ui.IsKeyPressed(guikit::Key::Digit5)) { SetSection(DeckSection::Hardware); return; }
         }
         if (ui.IsKeyPressed(guikit::Key::Digit9)) { SetSection(DeckSection::Settings); return; }
         if (ui.IsKeyPressed(guikit::Key::Digit0)) { m_powerModal.SetOpen(true); return; }
@@ -361,11 +378,8 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
             });
         },
         .onRunScript = [&, win](StringRef scriptPath) { RunScriptAction(win, scriptPath); },
-        .isInspectableDataFile = [&](StringRef vfsPath) -> bool {
-            return m_idePage.IsInspectableDataFile(vfsPath);
-        },
-        .onInspectDataFile = [&](StringRef vfsPath) {
-            m_idePage.OpenStandaloneInspector(win, m_snap.data_mounted, vfsPath);
+        .onOpenInInspector = [&](StringRef vfsPath, bool splitCompare) {
+            OpenFileInInspector(vfsPath, splitCompare);
         },
         .onOpenInIde = showIde
             ? keel::Function<void(StringRef, usize, usize)>([&, win](StringRef vfsPath, usize line1, usize col1) {
@@ -405,7 +419,10 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
 
         {
             const bool isFlushSection =
-                (m_section == DeckSection::Commander || m_section == DeckSection::Terminal || m_section == DeckSection::Ide);
+                (m_section == DeckSection::Commander ||
+                 m_section == DeckSection::Inspector ||
+                 m_section == DeckSection::Terminal ||
+                 m_section == DeckSection::Ide);
             const f32 pad = isFlushSection ? 0.0f : 14.0f;
             const f32 gap = isFlushSection ? 0.0f : 10.0f;
             auto body = Column(ui, ColumnOptions{
@@ -424,6 +441,9 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
                             m_commanderPage.SetPanePath(m_backend, m_commanderPage.ActivePaneIndex(), folderPath);
                             SetSection(DeckSection::Commander);
                         },
+                        .onOpenInInspector = [&](StringRef filePath) {
+                            OpenFileInInspector(filePath, false);
+                        },
                         .onRunScript = [&, win](StringRef scriptPath) { RunScriptAction(win, scriptPath); },
                         .onForceSnapshot = [&]() { m_forceSnapshot = true; },
                     });
@@ -431,11 +451,13 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
                 case DeckSection::Commander: {
                     const bool extModal = m_powerModal.IsOpen() || m_scriptRunModal.IsOpen() ||
                                           m_shortcutsPage.IsModalOpen() ||
-                                          m_idePage.IsStandaloneInspectorOpen() ||
                                           m_terminalPage.IsAnyModalOpen() || m_settingsPage.IsModalOpen();
                     m_commanderPage.Render(ui, m_backend, extModal, cmdCbs);
                     break;
                 }
+                case DeckSection::Inspector:
+                    m_inspectorPage.Render(ui, m_snap.data_mounted);
+                    break;
                 case DeckSection::Ide:
                     m_idePage.Render(ui, win, m_snap.data_mounted);
                     break;
@@ -486,7 +508,6 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
     }
 
     m_commanderPage.RenderEditorModal(ui, m_backend, m_scriptRunModal.IsOpen() || m_powerModal.IsOpen(), cmdCbs);
-    m_idePage.RenderStandaloneInspectorModal(ui, win, m_section == DeckSection::Ide);
     m_scriptRunModal.Render(ui, win, ScriptRunModalCallbacks{
         .onStatus = [&](StringRef s, bool err) { m_statusBar.SetStatus(s, err); },
         .onOpenFileLocation = [&](StringRef vfsPath, usize ln, usize col) {

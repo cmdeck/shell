@@ -16,19 +16,14 @@ enum class DeckSection : keel::u8 {
     Settings = 5u,
     RunningApp = 6u,
     Ide = 7u,
+    Inspector = 8u,
 };
 
 enum class CommanderMode : keel::u8 {
     Panels = 0u,
     Viewer = 1u,
     Editor = 2u,
-};
-
-enum class CommanderSortKey : keel::u8 {
-    Name = 0u,
-    DateModified = 1u,
-    Type = 2u,
-    Size = 3u,
+    Inspector = 3u,
 };
 
 enum class WorkspaceSortKey : keel::u8 {

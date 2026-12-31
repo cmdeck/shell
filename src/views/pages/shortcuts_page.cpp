@@ -1,6 +1,7 @@
 #include "cmdeck/shell/views/pages/shortcuts_page.hpp"
 
 #include "cmdeck/shell/shell_utils.hpp"
+#include "guikit/inspector/inspect_source.hpp"
 #include "guikit/actions/button.hpp"
 #include "guikit/display/heading.hpp"
 #include "guikit/display/tag.hpp"
@@ -85,6 +86,20 @@ void ShortcutsPage::LaunchAt(
         cbs.onRunScript(s.target.as_ref());
         m_lastLaunchTitle.assign(s.title.as_ref());
         m_lastLaunchOutput = format("Running {}...", s.target.as_ref());
+        m_lastLaunchError = false;
+        return;
+    }
+    if (s.target.as_ref() == "@inspector") {
+        if (cbs.onSelectSection) cbs.onSelectSection(DeckSection::Inspector);
+        if (cbs.onStatus) cbs.onStatus("Opened Data & Media Inspector", false);
+        return;
+    }
+    if (s.kind == DeckShortcutKind::App &&
+        cbs.onOpenInInspector &&
+        guikit::inspector::FileInspectSource::CanInspectFile(s.target.as_ref())) {
+        cbs.onOpenInInspector(s.target.as_ref());
+        m_lastLaunchTitle.assign(s.title.as_ref());
+        m_lastLaunchOutput = format("Inspected {}", s.target.as_ref());
         m_lastLaunchError = false;
         return;
     }

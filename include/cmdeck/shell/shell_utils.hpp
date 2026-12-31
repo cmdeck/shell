@@ -47,7 +47,6 @@ void EncodeHistoryLine(keel::String& dst, keel::StringRef cmd);
 [[nodiscard]] keel::String JoinVfsPath(keel::StringRef dir, keel::StringRef name);
 [[nodiscard]] keel::String ParentVfsPath(keel::StringRef path);
 [[nodiscard]] keel::String NormalizeVfsInput(keel::StringRef baseDir, keel::StringRef rawInput);
-[[nodiscard]] keel::ArrayRef<keel::StringRef> DefaultCommanderBookmarks() noexcept;
 
 [[nodiscard]] keel::StringRef FormatBytesShort(keel::u64 bytes, char* buf, keel::usize cap) noexcept;
 [[nodiscard]] keel::StringRef FormatUptimeShort(keel::u64 ms, char* buf, keel::usize cap) noexcept;
@@ -57,28 +56,6 @@ void EncodeHistoryLine(keel::String& dst, keel::StringRef cmd);
 [[nodiscard]] keel::i32 CompareAsciiIcase(keel::StringRef a, keel::StringRef b) noexcept;
 [[nodiscard]] bool StartsWithIcase(keel::StringRef text, keel::StringRef prefix) noexcept;
 [[nodiscard]] bool ContainsIcase(keel::StringRef haystack, keel::StringRef needle) noexcept;
-[[nodiscard]] bool IsHiddenEntryName(keel::StringRef name) noexcept;
-[[nodiscard]] keel::StringRef ClassifyDirEntryKind(const DeckDirEntry& e) noexcept;
-
-void SortDirEntries(
-    keel::Array<DeckDirEntry>& entries,
-    CommanderSortKey sortKey = CommanderSortKey::Name,
-    bool sortAsc = true
-) noexcept;
-[[nodiscard]] keel::StringRef CommanderSortKeyToCfg(CommanderSortKey k) noexcept;
-[[nodiscard]] CommanderSortKey ParseCommanderSortKeyCfg(keel::StringRef s) noexcept;
-void ClampHiddenCommanderSortKey(
-    bool showDateModified,
-    bool showType,
-    bool showSize,
-    CommanderSortKey& sortKey
-) noexcept;
-void EnsureCommanderSortColumnVisible(
-    CommanderSortKey sortKey,
-    bool& showDateModified,
-    bool& showType,
-    bool& showSize
-) noexcept;
 
 [[nodiscard]] keel::StringRef WorkspaceSortKeyToCfg(WorkspaceSortKey k) noexcept;
 [[nodiscard]] WorkspaceSortKey ParseWorkspaceSortKeyCfg(keel::StringRef s) noexcept;
@@ -99,27 +76,5 @@ void SortWorkspaceVars(
     WorkspaceSortKey sortKey,
     bool sortAsc
 ) noexcept;
-
-[[nodiscard]] guikit::SyntaxConfig MakeMSyntaxConfig() noexcept;
-[[nodiscard]] keel::Optional<guikit::SyntaxConfig> SyntaxForVfsPath(keel::StringRef vfsPath) noexcept;
-
-[[nodiscard]] keel::Error CopyVfsRecursive(
-    IDeckSystemBackend& backend,
-    keel::StringRef srcPath,
-    keel::StringRef dstPath,
-    keel::usize depth = 0u
-);
-[[nodiscard]] keel::Error RemoveVfsRecursive(
-    IDeckSystemBackend& backend,
-    keel::StringRef targetPath,
-    bool isDir,
-    keel::usize depth = 0u
-);
-[[nodiscard]] keel::Error MoveOrRenameVfs(
-    IDeckSystemBackend& backend,
-    keel::StringRef srcPath,
-    keel::StringRef dstPath,
-    bool isDir
-);
 
 } // namespace cmdeck::shell

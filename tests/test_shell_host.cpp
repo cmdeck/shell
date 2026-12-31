@@ -2,6 +2,7 @@
 #include "cmdeck/shell/input_keymap.hpp"
 #include "cmdeck/shell/remote_server.hpp"
 #include "cmdeck/shell/wc_presenter.hpp"
+#include "guikit/sw.hpp"
 #if defined(CMDECK_SHELL_HAS_M)
 #include "cmdeck/shell/m_session_host.hpp"
 #include "keel/ipc.h"
@@ -219,6 +220,128 @@ keel::i32 main() {
                   mock.uiCfg.as_ref().find("term_sess_8") == keel::kInvalidIndex &&
                   mock.uiCfg.as_ref().find("term_figures") == keel::kInvalidIndex,
                   "term.legacy_orphans_and_figures_pruned_and_resaved");
+        }
+
+        // Embedded `cmdeck::commander::CommanderWorkbench` + `guikit::inspector::InspectorModal` inside `DeckWorkbench`
+        auto cmdTmp = keel::fs_create_temp_dir("cmdeck_cmd_test_");
+        if (cmdTmp.is_ok()) {
+            const keel::String csvHost = keel::path_join(cmdTmp.value().as_ref(), "telemetry.csv");
+            keel::discard(keel::fs_write_text(csvHost.as_ref(), "time_s,voltage_v\n0.0,3.31\n0.5,3.29\n"));
+
+            struct CmdInspBackend final : IDeckSystemBackend {
+                keel::String hostCsv{};
+                keel::String scriptBody{"x = 1 + 2;\n"};
+
+                keel::Error listDir(keel::StringRef p, keel::Array<DeckDirEntry>& out) override {
+                    out.clear();
+                    if (p == "/data") {
+                        DeckDirEntry e1{};
+                        e1.name.assign("demo.m");
+                        e1.size = scriptBody.size();
+                        out.push_back(e1);
+                        DeckDirEntry e2{};
+                        e2.name.assign("telemetry.csv");
+                        e2.size = 38u;
+                        out.push_back(e2);
+                    }
+                    return keel::Error::ok();
+                }
+                keel::Error readTextPreview(keel::StringRef, keel::usize, keel::String& out) override {
+                    out = scriptBody.clone();
+                    return keel::Error::ok();
+                }
+                keel::Error readEditableText(keel::StringRef p, keel::usize, keel::String& out, bool& bin) override {
+                    bin = false;
+                    if (p == "/data/demo.m") {
+                        out = scriptBody.clone();
+                        return keel::Error::ok();
+                    }
+                    return keel::Error{keel::ErrorCode::NotFound, 0};
+                }
+                keel::Error readTextConfig(keel::StringRef, keel::String&) override {
+                    return keel::Error{keel::ErrorCode::NotFound, 0};
+                }
+                keel::Error writeTextConfig(keel::StringRef p, keel::StringRef c) override {
+                    if (p == "/data/demo.m") scriptBody = keel::String::from(c);
+                    return keel::Error::ok();
+                }
+                keel::Error makeDir(keel::StringRef) override { return keel::Error::ok(); }
+                keel::Error removePath(keel::StringRef) override { return keel::Error::ok(); }
+                keel::Error renamePath(keel::StringRef, keel::StringRef) override { return keel::Error::ok(); }
+                keel::Error copyFile(keel::StringRef, keel::StringRef) override { return keel::Error::ok(); }
+                bool launchApp(keel::StringRef, keel::StringRef, keel::StringRef, keel::String&) override { return false; }
+                bool runMScript(keel::StringRef, keel::String&, keel::u64) override { return false; }
+                bool loadDriver(keel::StringRef, keel::String&) override { return false; }
+                bool evalMRepl(keel::StringRef, keel::String&, bool&, bool&) override { return false; }
+                void resetMRepl() override {}
+                bool isMRuntimeAvailable() const noexcept override { return false; }
+                void listRunningUiApps(keel::Array<DeckRunningUiAppInfo>& out) const override { out.clear(); }
+                void renderRunningUiApp(keel::u64, guikit::Context&) override {}
+                void closeRunningUiApp(keel::u64) override {}
+                void pollAndSnapshot(DeckSystemSnapshot& out) override {
+                    out = DeckSystemSnapshot{};
+                    out.data_mounted = true;
+                }
+                bool killProcess(keel::u64, keel::String&) override { return false; }
+                void clearFinishedProcesses() override {}
+                void readProcessOutput(keel::u64, keel::String&, keel::String&) override {}
+                void readKernelLog(keel::String&) override {}
+                bool rescanUsbHotplug(keel::String&) override { return true; }
+                bool applyNetworkIpv4(keel::StringRef, keel::String&) override { return true; }
+                bool armBootNext(keel::String&) override { return true; }
+                bool clearBootNext(keel::String&) override { return true; }
+                bool rollbackOtaEfi(keel::String&) override { return false; }
+                void requestPowerAction(DeckPowerAction) noexcept override {}
+                bool isHostPreview() const noexcept override { return true; }
+                keel::String resolveIdeHostPath(keel::StringRef vfsPath) const override {
+                    if (vfsPath == "/data/telemetry.csv") return hostCsv.clone();
+                    return keel::String::from(vfsPath);
+                }
+            };
+
+            CmdInspBackend cb;
+            cb.hostCsv = csvHost.clone();
+            DeckWorkbench cwb(cb);
+            cwb.RefreshAll();
+
+            check(cwb.OpenCommanderEditor("/data/demo.m"), "commander.open_editor_modal");
+            check(cwb.Section() == DeckSection::Commander && cwb.ActiveCommanderMode() == CommanderMode::Editor,
+                  "commander.mode_editor");
+            cwb.CloseCommanderSubView();
+            check(cwb.ActiveCommanderMode() == CommanderMode::Panels, "commander.close_subview_to_panels");
+
+            // Engine-free inspection via `guikit::inspector::InspectorModal` (`isMRuntimeAvailable() == false`!)
+            cwb.OpenCommanderInspector("/data/telemetry.csv");
+            check(cwb.ActiveCommanderMode() == CommanderMode::Inspector, "commander.mode_inspector_without_numkit");
+
+            guikit::Context ui;
+            auto canvas = guikit::sw::CreateSwCanvas();
+            for (keel::u32 f = 0u; f < 4u; ++f) {
+                ui.BeginFrame({1280.0f, 720.0f}, 1.0f);
+                cwb.Render(ui, nullptr);
+                ui.EndFrame(*canvas);
+                keel::sleep_ns(8000000ULL);
+            }
+            ui.ClearCanvas();
+            cwb.CloseCommanderSubView();
+            check(cwb.ActiveCommanderMode() == CommanderMode::Panels, "commander.close_inspector_to_panels");
+
+            // Multi-tab `InspectorPage` (`DeckSection::Inspector`) + side-by-side Split Compare without NumKit!
+            const keel::String csvHost2 = keel::path_join(cmdTmp.value().as_ref(), "telemetry_b.csv");
+            keel::discard(keel::fs_write_text(csvHost2.as_ref(), "time_s,voltage_v\n0.0,3.35\n0.5,3.33\n"));
+            cwb.OpenFileInInspector("/data/telemetry.csv", false);
+            check(cwb.Section() == DeckSection::Inspector && cwb.Inspector().TabCount() == 1u,
+                  "inspector_page.open_tab_1");
+            cwb.Inspector().Workbench().OpenCompareFile(csvHost2.as_ref());
+            check(cwb.Inspector().IsSplitCompare(), "inspector_page.split_compare_active");
+            for (keel::u32 f = 0u; f < 3u; ++f) {
+                ui.BeginFrame({1280.0f, 720.0f}, 1.0f);
+                cwb.Render(ui, nullptr);
+                ui.EndFrame(*canvas);
+            }
+            ui.ClearCanvas();
+
+            keel::discard(keel::fs_remove_all(cmdTmp.value().as_ref()));
         }
     }
 

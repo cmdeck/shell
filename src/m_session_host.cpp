@@ -29,6 +29,21 @@
 #include "numkit/value/tensor_ops.hpp"
 #include "numkit/value/text_format.hpp"
 
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+#include "keel/ipc.h"
+#if defined(CMDECK_SHELL_HAS_AUDIO)
+#include "numkit/audio.hpp"
+#endif
+#include "numkit/dsp.hpp"
+#include "numkit/hdf5.hpp"
+#include "numkit/ide/ide_protocol.hpp"
+#include "numkit/ide/ide_session.hpp"
+#include "numkit/io.hpp"
+#include "numkit/pkg.hpp"
+#include "numkit/signal.hpp"
+#include "numkit/table.hpp"
+#endif
+
 namespace cmdeck::shell {
 namespace {
 
@@ -128,6 +143,32 @@ using numkit::ValueType;
     }
     outHost = keel::path_join(sandboxRoot, rel);
     return true;
+}
+
+[[nodiscard]] keel::String map_host_or_vfs_to_vfs(keel::StringRef sandboxRoot,
+                                                  keel::StringRef fallbackVfsCwd,
+                                                  keel::StringRef rawPath) {
+    keel::StringRef trimmed = rawPath.trim();
+    if (trimmed.empty()) {
+        return normalize_vfs_path("/data", fallbackVfsCwd);
+    }
+    if (!sandboxRoot.empty()) {
+        keel::PathBuf normRoot;
+        keel::PathBuf normIn;
+        keel::path_normalize_into(sandboxRoot, normRoot);
+        keel::path_normalize_into(trimmed, normIn);
+        const keel::StringRef rRef = normRoot.as_ref();
+        const keel::StringRef inRef = normIn.as_ref();
+        if (!rRef.empty() && starts_with_icase(inRef, rRef)) {
+            if (inRef.size() == rRef.size()) {
+                return keel::String::from("/");
+            }
+            if (inRef[rRef.size()] == '/') {
+                return normalize_vfs_path("/data", inRef.substr(rRef.size()));
+            }
+        }
+    }
+    return normalize_vfs_path(fallbackVfsCwd, trimmed);
 }
 
 [[nodiscard]] bool line_has_m_continuation(keel::StringRef line) noexcept {
@@ -325,7 +366,7 @@ struct SessionEnv {
     void syncCwdFromEngine(const numkit::Engine& eng) {
         const keel::StringRef ec = eng.cwd().as_ref();
         if (!ec.empty()) {
-            cwd = normalize_vfs_path("/data", ec);
+            cwd = map_host_or_vfs_to_vfs(sandboxRoot.as_ref(), "/data", ec);
         }
     }
 
@@ -1120,7 +1161,7 @@ void install_cmdeck_kernel_builtins(numkit::Engine& eng, SessionEnv& env) {
         numkit::Engine& e = numkit::coreEngine(ctx);
         envPtr->syncCwdFromEngine(e);
         const keel::String raw = require_text_arg(args[0], "cat", 1u);
-        const keel::String target = normalize_vfs_path(envPtr->cwd.as_ref(), raw.as_ref());
+        const keel::String target = map_host_or_vfs_to_vfs(envPtr->sandboxRoot.as_ref(), envPtr->cwd.as_ref(), raw.as_ref());
         keel::String text;
         if (envPtr->vfsReadText(target.as_ref(), text).is_err()) {
             const keel::String msg = keel::format("cat: cannot read '{}'", target.as_ref());
@@ -1145,7 +1186,7 @@ void install_cmdeck_kernel_builtins(numkit::Engine& eng, SessionEnv& env) {
         numkit::Engine& e = numkit::coreEngine(ctx);
         envPtr->syncCwdFromEngine(e);
         const keel::String raw = require_text_arg(args[0], "loaddrv", 1u);
-        const keel::String p = normalize_vfs_path(envPtr->cwd.as_ref(), raw.as_ref());
+        const keel::String p = map_host_or_vfs_to_vfs(envPtr->sandboxRoot.as_ref(), envPtr->cwd.as_ref(), raw.as_ref());
         keel::String msg;
         const bool ok = osp->loadDriver(p.as_ref(), msg);
         if (!ok) {
@@ -1171,7 +1212,7 @@ void install_cmdeck_kernel_builtins(numkit::Engine& eng, SessionEnv& env) {
         envPtr->syncCwdFromEngine(e);
         const keel::String raw = require_text_arg(args[0], "spawn", 1u);
         const keel::String rawArgs = (args.size() >= 2u) ? require_text_arg(args[1], "spawn", 2u) : keel::String{};
-        const keel::String p = normalize_vfs_path(envPtr->cwd.as_ref(), raw.as_ref());
+        const keel::String p = map_host_or_vfs_to_vfs(envPtr->sandboxRoot.as_ref(), envPtr->cwd.as_ref(), raw.as_ref());
         keel::String msg;
         keel::discard(osp->launchApp(p.as_ref(), rawArgs.as_ref(), envPtr->cwd.as_ref(), msg));
         if (nargout == 0u) {
@@ -1195,7 +1236,7 @@ void install_cmdeck_kernel_builtins(numkit::Engine& eng, SessionEnv& env) {
         const keel::String rawPath = require_text_arg(args[0], "run", 1u);
         const keel::String rawArgs = (args.size() >= 2u) ? require_text_arg(args[1], "run", 2u) : keel::String{};
 
-        keel::String resolved = normalize_vfs_path(envPtr->cwd.as_ref(), rawPath.as_ref());
+        keel::String resolved = map_host_or_vfs_to_vfs(envPtr->sandboxRoot.as_ref(), envPtr->cwd.as_ref(), rawPath.as_ref());
         if (resolved.as_ref().ends_with(".m")) {
             keel::String src;
             if (envPtr->vfsReadText(resolved.as_ref(), src).is_err()) {
@@ -2396,6 +2437,17 @@ struct MSessionInstance {
         numkit::math::install(engine);
         numkit::str::install(engine);
         numkit::linalg::install(engine);
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+        numkit::io::install(engine);
+        numkit::hdf5::install(engine);
+        numkit::table::install(engine);
+        numkit::dsp::install(engine);
+        numkit::signal::install(engine);
+#if defined(CMDECK_SHELL_HAS_AUDIO)
+        numkit::audio::install(engine);
+#endif
+        numkit::pkg::install(engine);
+#endif
         install_cmdeck_io_builtins(engine);
         install_cmdeck_kernel_builtins(engine, env);
         install_cmdeck_plot_builtins(engine, env.figureHost);
@@ -2573,12 +2625,64 @@ struct MSessionInstance {
     }
 };
 
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+void init_ide_worker_builtins(numkit::Engine& eng) {
+    numkit::os::install(eng);
+    numkit::math::install(eng);
+    numkit::str::install(eng);
+    numkit::linalg::install(eng);
+    numkit::table::install(eng);
+    numkit::dsp::install(eng);
+    numkit::signal::install(eng);
+#if defined(CMDECK_SHELL_HAS_AUDIO)
+    numkit::audio::install(eng);
+#endif
+    numkit::pkg::install(eng);
+    install_cmdeck_help_topics(eng);
+
+    DisplayFormat fmt = eng.displayFormat();
+    fmt.spacing = DisplayLineSpacing::Compact;
+    eng.setDisplayFormat(fmt);
+}
+
+struct InProcIdeWorker {
+    keel::u64 id = 0u;
+    SessionEnv env{};
+    keel::UniquePtr<numkit::ide::IdeSession> session{};
+    keel::ipc::IpcChannel workerChannel{};
+    keel::Thread thread{};
+    keel::Atomic<bool> finished{false};
+    bool threadSpawned = false;
+
+    ~InProcIdeWorker() noexcept {
+        stopAndJoin();
+    }
+
+    void stopAndJoin() noexcept {
+        if (session) {
+            session->engine().requestCancel();
+        }
+        workerChannel.signal_interrupt();
+        workerChannel.close();
+        if (threadSpawned) {
+            thread.join();
+            threadSpawned = false;
+        }
+    }
+};
+#endif
+
 struct MSessionHost::Impl {
     IMOsProvider& osProvider;
     keel::String sandboxRoot{};
     keel::String packagesDir{};
     keel::Array<keel::UniquePtr<MSessionInstance>> sessions{};
     keel::u64 nextSessionId = 1u;
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+    mutable keel::Mutex ideWorkersMtx{};
+    keel::Array<keel::UniquePtr<InProcIdeWorker>> ideWorkers{};
+    keel::u64 nextIdeWorkerId = 1u;
+#endif
 
     Impl(keel::StringRef root, IMOsProvider& os)
         : osProvider(os),
@@ -2589,6 +2693,19 @@ struct MSessionHost::Impl {
         }
         // Always create default session #1 so `evalReplLine` / `resetRepl` work immediately.
         keel::discard(createSession("/data"));
+    }
+
+    ~Impl() noexcept {
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+        keel::Array<keel::UniquePtr<InProcIdeWorker>> closing;
+        {
+            keel::LockGuard<keel::Mutex> lk(ideWorkersMtx);
+            closing = keel::move(ideWorkers);
+        }
+        for (keel::usize i = 0u; i < closing.size(); ++i) {
+            if (closing[i]) closing[i]->stopAndJoin();
+        }
+#endif
     }
 
     [[nodiscard]] u64 createSession(keel::StringRef initialCwd) {
@@ -3146,6 +3263,148 @@ bool MSessionHost::pollSessionAsync(keel::u64 sessionId,
         anyActivity = true;
     }
     return anyActivity;
+}
+
+bool MSessionHost::supportsEmbeddedIde() const noexcept {
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+    return true;
+#else
+    return false;
+#endif
+}
+
+String MSessionHost::resolveIdeHostPath(keel::StringRef vfsPath) const {
+    keel::String normVfs = map_host_or_vfs_to_vfs(m_sandboxRoot.as_ref(), "/data", vfsPath);
+    if (m_sandboxRoot.empty()) {
+        return normVfs;
+    }
+    keel::String host;
+    if (resolve_sandbox_host_path(m_sandboxRoot.as_ref(), normVfs.as_ref(), host)) {
+        return keel::path_normalize(host.as_ref());
+    }
+    return keel::path_normalize(m_sandboxRoot.as_ref());
+}
+
+String MSessionHost::toDeckVfsPath(keel::StringRef ideOrVfsPath) const {
+    return map_host_or_vfs_to_vfs(m_sandboxRoot.as_ref(), "/data", ideOrVfsPath);
+}
+
+String MSessionHost::defaultIdeWorkingDir() const {
+    keel::String scriptsDir = resolveIdeHostPath("/data/scripts");
+    if (keel::fs_is_dir(scriptsDir.as_ref())) {
+        return scriptsDir;
+    }
+    return resolveIdeHostPath("/data");
+}
+
+void MSessionHost::getDefaultIdeSearchPaths(keel::Array<keel::String>& outPaths) const {
+    outPaths.clear();
+    outPaths.push_back(resolveIdeHostPath("/data/m/packages"));
+    outPaths.push_back(resolveIdeHostPath("/data/scripts"));
+}
+
+u64 MSessionHost::spawnIdeWorkerChannel(keel::ipc::IpcChannel& outClientChannel) {
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+    // Reap any previously finished worker threads first.
+    {
+        keel::Array<keel::UniquePtr<InProcIdeWorker>> reaped;
+        {
+            keel::LockGuard<keel::Mutex> lk(m_impl->ideWorkersMtx);
+            keel::usize i = 0u;
+            while (i < m_impl->ideWorkers.size()) {
+                if (m_impl->ideWorkers[i] &&
+                    m_impl->ideWorkers[i]->finished.load(keel::MemoryOrder::Acquire)) {
+                    reaped.push_back(keel::move(m_impl->ideWorkers[i]));
+                    m_impl->ideWorkers.erase(i);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        for (keel::usize i = 0u; i < reaped.size(); ++i) {
+            if (reaped[i]) reaped[i]->stopAndJoin();
+        }
+    }
+
+    keel::ipc::ChannelOptions opts{};
+    opts.magic = numkit::ide::kIdeMagic;
+    auto pairRes = keel::ipc::IpcChannel::create_pair(opts);
+    if (pairRes.is_err()) {
+        return 0u;
+    }
+
+    auto worker = keel::make_unique<InProcIdeWorker>();
+    worker->env.osProvider = &m_impl->osProvider;
+    worker->env.sandboxRoot = m_sandboxRoot.clone();
+    worker->env.cwd = keel::String::from("/data/scripts");
+    worker->session = keel::make_unique<numkit::ide::IdeSession>(&init_ide_worker_builtins);
+
+    numkit::Engine& eng = worker->session->engine();
+    eng.setSystemProvider(keel::make_unique<CmdeckSystemProvider>(m_impl->osProvider));
+    install_cmdeck_kernel_builtins(eng, worker->env);
+    const keel::String initDir = defaultIdeWorkingDir();
+    if (!initDir.empty()) {
+        eng.setCwd(initDir.as_ref());
+    }
+    if (!m_packagesDir.empty()) {
+        eng.pluginLoader().addSearchPath(m_packagesDir.as_ref());
+    }
+    keel::Array<keel::String> sp;
+    getDefaultIdeSearchPaths(sp);
+    for (keel::usize i = 0u; i < sp.size(); ++i) {
+        eng.addPath(sp[i].as_ref());
+    }
+
+    worker->workerChannel = keel::move(pairRes.value().second);
+
+    keel::u64 workerId = 0u;
+    {
+        keel::LockGuard<keel::Mutex> lk(m_impl->ideWorkersMtx);
+        workerId = m_impl->nextIdeWorkerId++;
+        worker->id = workerId;
+        InProcIdeWorker* raw = worker.get();
+        char thName[32]{};
+        const keel::StringRef tname = keel::format_buf(thName, "ide_w_{}", workerId);
+        auto tr = keel::Thread::spawn([raw]() {
+            keel::discard(raw->session->runBlocking(raw->workerChannel));
+            raw->finished.store(true, keel::MemoryOrder::Release);
+        }, tname);
+        if (tr.is_err()) {
+            return 0u;
+        }
+        worker->thread = keel::move(tr.value());
+        worker->threadSpawned = true;
+        m_impl->ideWorkers.push_back(keel::move(worker));
+    }
+
+    outClientChannel = keel::move(pairRes.value().first);
+    return workerId;
+#else
+    keel::discard(outClientChannel);
+    return 0u;
+#endif
+}
+
+void MSessionHost::stopIdeWorkerChannel(keel::u64 workerId) noexcept {
+#if defined(CMDECK_SHELL_HAS_IDE_WORKER)
+    if (workerId == 0u) return;
+    keel::UniquePtr<InProcIdeWorker> target;
+    {
+        keel::LockGuard<keel::Mutex> lk(m_impl->ideWorkersMtx);
+        for (keel::usize i = 0u; i < m_impl->ideWorkers.size(); ++i) {
+            if (m_impl->ideWorkers[i] && m_impl->ideWorkers[i]->id == workerId) {
+                target = keel::move(m_impl->ideWorkers[i]);
+                m_impl->ideWorkers.erase(i);
+                break;
+            }
+        }
+    }
+    if (target) {
+        target->stopAndJoin();
+    }
+#else
+    keel::discard(workerId);
+#endif
 }
 
 } // namespace cmdeck::shell

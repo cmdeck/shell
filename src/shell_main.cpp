@@ -138,10 +138,11 @@ constexpr keel::StringRef kBareSignalsMSource =
     "sig = 0.65 * sin(2 * pi * 4 * t) + 0.30 * sin(2 * pi * 11 * t + 0.4);\n"
     "env = exp(-3.0 * t);\n"
     "\n"
-    "figure('Signal Analysis');\n"
-    "plot(t, sig .* env, 'Damped Signal');\n"
+    "figure('Name', 'Signal Analysis');\n"
+    "plot(t, sig .* env, 'DisplayName', 'Damped Signal');\n"
     "hold on;\n"
-    "plot(t, env, 'Envelope');\n"
+    "plot(t, env, '--', 'DisplayName', 'Envelope');\n"
+    "legend('show');\n"
     "xlabel('Time (s)');\n"
     "ylabel('Amplitude');\n"
     "title('Damped Multi-Harmonic Signal');\n"
@@ -149,10 +150,24 @@ constexpr keel::StringRef kBareSignalsMSource =
     "[X, Y] = meshgrid(linspace(-3, 3, 40), linspace(-3, 3, 40));\n"
     "R = sqrt(X.^2 + Y.^2) + 1e-9;\n"
     "Z = sin(2.2 * R) ./ (0.8 + R);\n"
-    "figure('Radial Field');\n"
+    "figure('Name', 'Radial Field');\n"
     "surf(X, Y, Z);\n"
     "title('2D Radial Sinc Field');\n"
     "disp('Generated 2 figures (Signal Analysis & Radial Field).');\n";
+
+constexpr keel::StringRef kBareAudioDevicesMSource =
+    "% USB Audio Device Probe (audiodevinfo / audioDeviceReader / audioDeviceWriter)\n"
+    "info = audiodevinfo();\n"
+    "fprintf('=== USB Audio Input Devices (%d) ===\\n', numel(info.input));\n"
+    "for k = 1:numel(info.input)\n"
+    "    d = info.input(k);\n"
+    "    fprintf('  [%d] %s (%s) — %d ch @ %.0f Hz\\n', d.ID, d.Name, d.DriverVersion, d.NumChannels, d.PreferredSampleRate);\n"
+    "end\n"
+    "fprintf('=== USB Audio Output Devices (%d) ===\\n', numel(info.output));\n"
+    "for k = 1:numel(info.output)\n"
+    "    d = info.output(k);\n"
+    "    fprintf('  [%d] %s (%s) — %d ch @ %.0f Hz\\n', d.ID, d.Name, d.DriverVersion, d.NumChannels, d.PreferredSampleRate);\n"
+    "end\n";
 
 constexpr keel::StringRef kBareDeckBannerMSource =
     "% Sample drop-in M package function in /data/m/packages\n"
@@ -664,6 +679,29 @@ public:
             ? m_m->pollSessionAsync(sessionId, outStreamChunk, outClearedScreen, outFinished, outHadError, outErrorText)
             : false;
     }
+
+    bool supportsEmbeddedIde() const noexcept override {
+        return m_m ? m_m->supportsEmbeddedIde() : false;
+    }
+    keel::u64 spawnIdeWorkerChannel(keel::ipc::IpcChannel& outClientChannel) override {
+        return m_m ? m_m->spawnIdeWorkerChannel(outClientChannel) : 0u;
+    }
+    void stopIdeWorkerChannel(keel::u64 workerId) noexcept override {
+        if (m_m) m_m->stopIdeWorkerChannel(workerId);
+    }
+    keel::String resolveIdeHostPath(keel::StringRef vfsPath) const override {
+        return m_m ? m_m->resolveIdeHostPath(vfsPath) : keel::String::from(vfsPath);
+    }
+    keel::String toDeckVfsPath(keel::StringRef ideOrVfsPath) const override {
+        return m_m ? m_m->toDeckVfsPath(ideOrVfsPath) : keel::String::from(ideOrVfsPath);
+    }
+    keel::String defaultIdeWorkingDir() const override {
+        return m_m ? m_m->defaultIdeWorkingDir() : keel::String::from("/data/scripts");
+    }
+    void getDefaultIdeSearchPaths(keel::Array<keel::String>& outPaths) const override {
+        if (m_m) m_m->getDefaultIdeSearchPaths(outPaths);
+        else outPaths.clear();
+    }
 #endif
 
     void listRunningUiApps(keel::Array<cmdeck::shell::DeckRunningUiAppInfo>& out) const override {
@@ -1039,6 +1077,11 @@ private:
         }
         if (!keel::fs_exists("/data/scripts/signals.m")) {
             if (keel::fs_write_text("/data/scripts/signals.m", kBareSignalsMSource).is_ok()) {
+                wroteAny = true;
+            }
+        }
+        if (!keel::fs_exists("/data/scripts/audio_devices.m")) {
+            if (keel::fs_write_text("/data/scripts/audio_devices.m", kBareAudioDevicesMSource).is_ok()) {
                 wroteAny = true;
             }
         }

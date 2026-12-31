@@ -10,6 +10,10 @@
 #include "keel/smart_ptr.h"
 #include "keel/string.h"
 
+namespace keel::ipc {
+class IpcChannel;
+} // namespace keel::ipc
+
 namespace cmdeck::shell {
 
 // Typed C++20 provider exposing cmdeck OS state, VFS, and process actions to M terminal builtins.
@@ -186,6 +190,15 @@ public:
 
     [[nodiscard]] StringRef sandboxRoot() const noexcept { return m_sandboxRoot.as_ref(); }
     [[nodiscard]] StringRef packagesDir() const noexcept { return m_packagesDir.as_ref(); }
+
+    // Embedded in-process `numkit::ide::IdeSession` worker lifecycle & path mapping.
+    [[nodiscard]] bool supportsEmbeddedIde() const noexcept;
+    [[nodiscard]] u64 spawnIdeWorkerChannel(keel::ipc::IpcChannel& outClientChannel);
+    void stopIdeWorkerChannel(u64 workerId) noexcept;
+    [[nodiscard]] String resolveIdeHostPath(StringRef vfsPath) const;
+    [[nodiscard]] String toDeckVfsPath(StringRef ideOrVfsPath) const;
+    [[nodiscard]] String defaultIdeWorkingDir() const;
+    void getDefaultIdeSearchPaths(Array<String>& outPaths) const;
 
 private:
     struct Impl;

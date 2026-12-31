@@ -4,6 +4,7 @@
 #include "cmdeck/shell/wc_presenter.hpp"
 #if defined(CMDECK_SHELL_HAS_M)
 #include "cmdeck/shell/m_session_host.hpp"
+#include "keel/ipc.h"
 #endif
 #include "keel/array.h"
 #include "keel/core.h"
@@ -213,9 +214,11 @@ keel::i32 main() {
             DeckWorkbench wb3(mock);
             wb3.RefreshAll();
             check(wb3.TerminalSessionCount() == 1u && wb3.TerminalSessionOrdinal(0u) == 1u, "term.legacy_single_live_session");
+            check(!wb3.TerminalDockLayout().HasPanel("term_figures"), "term.figures_removed_from_terminal_dock");
             check(mock.uiCfg.as_ref().find("term_sess_7") == keel::kInvalidIndex &&
-                  mock.uiCfg.as_ref().find("term_sess_8") == keel::kInvalidIndex,
-                  "term.legacy_orphans_pruned_and_resaved");
+                  mock.uiCfg.as_ref().find("term_sess_8") == keel::kInvalidIndex &&
+                  mock.uiCfg.as_ref().find("term_figures") == keel::kInvalidIndex,
+                  "term.legacy_orphans_and_figures_pruned_and_resaved");
         }
     }
 
@@ -492,6 +495,58 @@ keel::i32 main() {
         check(mh.evalSessionLine(s2, "k_inf > 0", out, isErr, cleared) && !isErr &&
               out.as_ref().find("1") != keel::kInvalidIndex,
               "m.s2_async_session_recovers_after_cancel");
+
+        // DSP / Signal Processing (`fft`, `hann`) & In-process `IdeSession` worker channel spawning.
+        if (mh.supportsEmbeddedIde()) {
+            check(mh.evalSessionLine(s2, "Xf = fft([1 0 1 0]); abs(Xf(1) - 2) < 1e-9 && abs(Xf(3) - 2) < 1e-9",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_dsp_fft_installed");
+            check(mh.evalSessionLine(s2, "win_h = hann(16); numel(win_h) == 16",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_signal_hann_installed");
+            check(mh.evalSessionLine(s2,
+                                     "adev = audiodevinfo('Driver', 'Dummy'); "
+                                     "numel(adev.input) >= 1 && numel(adev.output) >= 1",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_audio_devinfo_dummy");
+            check(mh.evalSessionLine(s2,
+                                     "adr = audioDeviceReader(48000, 64, 'Driver', 'Dummy', 'NumChannels', 2, 'DummyRealtimeThread', false); "
+                                     "injectDummyInput(adr, ones(64, 2) * 0.25); "
+                                     "[x_in, ov] = adr(); release(adr); "
+                                     "size(x_in, 1) == 64 && size(x_in, 2) == 2 && abs(x_in(1, 1) - 0.25) < 1e-5",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_audio_reader_dummy_roundtrip");
+            check(mh.evalSessionLine(s2,
+                                     "adw = audioDeviceWriter(48000, 'Driver', 'Dummy', 'BufferSize', 64, 'DummyRealtimeThread', false); "
+                                     "adw(ones(64, 2) * 0.5); "
+                                     "y_out = captureDummyOutput(adw, 64); release(adw); "
+                                     "size(y_out, 1) == 64 && size(y_out, 2) == 2 && abs(y_out(1, 1) - 0.5) < 1e-5",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_audio_writer_dummy_roundtrip");
+            check(mh.evalSessionLine(s2,
+                                     "adr_map = audioDeviceReader(48000, 32, 'Driver', 'Dummy', 'Device', 'dummy:pro16', "
+                                     "'ChannelMappingSource', 'Property', 'ChannelMapping', [4 2], 'DummyRealtimeThread', false); "
+                                     "inj4 = [ones(32,1)*0.1, ones(32,1)*0.2, ones(32,1)*0.3, ones(32,1)*0.4]; "
+                                     "injectDummyInput(adr_map, inj4); "
+                                     "xm = adr_map(); release(adr_map); "
+                                     "size(xm, 2) == 2 && abs(xm(1, 1) - 0.4) < 1e-5 && abs(xm(1, 2) - 0.2) < 1e-5",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_audio_reader_noncontiguous_channel_mapping");
+            check(mh.evalSessionLine(s2,
+                                     "adw_map = audioDeviceWriter(48000, 'Driver', 'Dummy', 'Device', 'dummy:pro16', "
+                                     "'BufferSize', 32, 'ChannelMappingSource', 'Property', 'ChannelMapping', [4 2], 'DummyRealtimeThread', false); "
+                                     "adw_map([ones(32,1)*0.75, ones(32,1)*(-0.25)]); "
+                                     "ym = captureDummyOutput(adw_map, 32); release(adw_map); "
+                                     "size(ym, 2) == 4 && abs(ym(1, 1)) < 1e-6 && abs(ym(1, 2) + 0.25) < 1e-5 && "
+                                     "abs(ym(1, 3)) < 1e-6 && abs(ym(1, 4) - 0.75) < 1e-5",
+                                     out, isErr, cleared) && !isErr && out.as_ref().find("1") != keel::kInvalidIndex,
+                  "m.s2_audio_writer_noncontiguous_channel_mapping");
+
+            keel::ipc::IpcChannel clientChan{};
+            const keel::u64 wid = mh.spawnIdeWorkerChannel(clientChan);
+            check(wid != 0u && clientChan.is_open(), "m.ide_worker_channel_spawned");
+            mh.stopIdeWorkerChannel(wid);
+        }
 
         mh.closeSession(s2);
         keel::discard(keel::fs_remove_all(tmpDir.value().as_ref()));

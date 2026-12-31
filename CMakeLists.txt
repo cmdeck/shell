@@ -8,7 +8,23 @@ set(CMDECK_SHELL_LIB_SOURCES
     src/deck_workbench.cpp
     src/input_keymap.cpp
     src/remote_server.cpp
+    src/shell_utils.cpp
     src/wc_presenter.cpp
+    src/views/chrome/deck_status_bar.cpp
+    src/views/chrome/nav_rail.cpp
+    src/views/modals/commander_ops_modals.cpp
+    src/views/modals/file_editor_modal.cpp
+    src/views/modals/power_modal.cpp
+    src/views/modals/script_run_modal.cpp
+    src/views/modals/shortcut_editor_modal.cpp
+    src/views/pages/commander_page.cpp
+    src/views/pages/hardware_page.cpp
+    src/views/pages/ide_page.cpp
+    src/views/pages/processes_page.cpp
+    src/views/pages/running_app_page.cpp
+    src/views/pages/settings_page.cpp
+    src/views/pages/shortcuts_page.cpp
+    src/views/pages/terminal_page.cpp
 )
 set(_SHELL_HWY OFF)
 if(CMDECK_SHELL_WITH_HIGHWAY AND TARGET hwy)
@@ -33,6 +49,10 @@ target_include_directories(cmdeck_shell
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(cmdeck_shell PUBLIC guikit::core guikit::plot guikit::sw guikit::gl cmdeck::kernel)
+if(TARGET numkit::ide_core)
+    target_link_libraries(cmdeck_shell PRIVATE numkit::ide_core)
+    target_compile_definitions(cmdeck_shell PRIVATE CMDECK_SHELL_HAS_IDE=1)
+endif()
 if(_SHELL_HWY)
     target_link_libraries(cmdeck_shell PRIVATE hwy)
     target_compile_definitions(cmdeck_shell PRIVATE CMDECK_SHELL_WITH_HIGHWAY=1)
@@ -57,11 +77,30 @@ if(TARGET numkit::m_lang AND TARGET numkit::os AND TARGET numkit::math AND TARGE
         numkit::str
         numkit::linalg
     )
+    if(TARGET numkit::ide_worker)
+        target_link_libraries(cmdeck_shell_m PRIVATE
+            numkit::ide_worker
+            numkit::io
+            numkit::hdf5
+            numkit::table
+            numkit::pkg
+            numkit::dsp
+            numkit::signal
+        )
+        if(TARGET numkit::audio)
+            target_link_libraries(cmdeck_shell_m PRIVATE numkit::audio)
+            target_compile_definitions(cmdeck_shell_m PRIVATE CMDECK_SHELL_HAS_AUDIO=1)
+        endif()
+        target_compile_definitions(cmdeck_shell_m PRIVATE CMDECK_SHELL_HAS_IDE_WORKER=1)
+    endif()
     if(TARGET keel::hwinfo)
         target_link_libraries(cmdeck_shell_m PRIVATE keel::hwinfo)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR CMDECK_KERNEL_FREESTANDING)
         target_compile_options(cmdeck_shell_m PRIVATE -fexceptions -frtti)
+        if(TARGET cmdeck::drivers)
+            target_link_libraries(cmdeck_shell_m PRIVATE cmdeck::drivers)
+        endif()
     elseif(COMMAND keel_enforce_guidelines)
         keel_enforce_guidelines(cmdeck_shell_m
             SCOPE ALL
@@ -132,6 +171,9 @@ else()
         if(TARGET cmdeck_shell_m)
             target_link_libraries(test_shell_host PRIVATE cmdeck::shell_m)
             target_compile_definitions(test_shell_host PRIVATE CMDECK_SHELL_HAS_M=1)
+        endif()
+        if(TARGET keel::ipc)
+            target_link_libraries(test_shell_host PRIVATE keel::ipc)
         endif()
         add_test(NAME test_shell_host COMMAND test_shell_host)
         if(COMMAND keel_enforce_guidelines)

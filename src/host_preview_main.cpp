@@ -10,6 +10,7 @@
 #include "keel/core.h"
 #include "keel/format.h"
 #include "keel/fs.h"
+#include "keel/math.h"
 #include "keel/number.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
@@ -57,10 +58,11 @@ constexpr StringRef kSignalsMSource =
     "sig = 0.65 * sin(2 * pi * 4 * t) + 0.30 * sin(2 * pi * 11 * t + 0.4);\n"
     "env = exp(-3.0 * t);\n"
     "\n"
-    "figure('Signal Analysis');\n"
-    "plot(t, sig .* env, 'Damped Signal');\n"
+    "figure('Name', 'Signal Analysis');\n"
+    "plot(t, sig .* env, 'DisplayName', 'Damped Signal');\n"
     "hold on;\n"
-    "plot(t, env, 'Envelope');\n"
+    "plot(t, env, '--', 'DisplayName', 'Envelope');\n"
+    "legend('show');\n"
     "xlabel('Time (s)');\n"
     "ylabel('Amplitude');\n"
     "title('Damped Multi-Harmonic Signal');\n"
@@ -68,10 +70,24 @@ constexpr StringRef kSignalsMSource =
     "[X, Y] = meshgrid(linspace(-3, 3, 40), linspace(-3, 3, 40));\n"
     "R = sqrt(X.^2 + Y.^2) + 1e-9;\n"
     "Z = sin(2.2 * R) ./ (0.8 + R);\n"
-    "figure('Radial Field');\n"
+    "figure('Name', 'Radial Field');\n"
     "surf(X, Y, Z);\n"
     "title('2D Radial Sinc Field');\n"
     "disp('Generated 2 figures (Signal Analysis & Radial Field).');\n";
+
+constexpr StringRef kAudioDevicesMSource =
+    "% USB & Host Audio Device Probe (audiodevinfo / audioDeviceReader / audioDeviceWriter)\n"
+    "info = audiodevinfo();\n"
+    "fprintf('=== Audio Input Devices (%d) ===\\n', numel(info.input));\n"
+    "for k = 1:numel(info.input)\n"
+    "    d = info.input(k);\n"
+    "    fprintf('  [%d] %s (%s) — %d ch @ %.0f Hz\\n', d.ID, d.Name, d.DriverVersion, d.NumChannels, d.PreferredSampleRate);\n"
+    "end\n"
+    "fprintf('=== Audio Output Devices (%d) ===\\n', numel(info.output));\n"
+    "for k = 1:numel(info.output)\n"
+    "    d = info.output(k);\n"
+    "    fprintf('  [%d] %s (%s) — %d ch @ %.0f Hz\\n', d.ID, d.Name, d.DriverVersion, d.NumChannels, d.PreferredSampleRate);\n"
+    "end\n";
 
 [[nodiscard]] bool write_fake_pe_file(StringRef path, u64 sizeBytes) {
     Array<u8> buf;
@@ -113,6 +129,56 @@ constexpr StringRef kSignalsMSource =
     const StringRef tag = "cmdeck signed Ring-0 diagnostic driver stub (CMDECK_ABI)";
     for (usize i = 0u; i < tag.size() && 32u + i < buf.size(); ++i) {
         buf[32u + i] = as<u8>(tag[i]);
+    }
+    return keel::fs_write_file(path, buf.as_ref()).is_ok();
+}
+
+[[nodiscard]] bool write_sample_wav_file(StringRef path) {
+    constexpr u32 sampleRate = 48000u;
+    constexpr u16 numChannels = 2u;
+    constexpr u16 bitsPerSample = 16u;
+    constexpr u32 frameCount = 4800u; // 100 ms stereo test tone
+    const u32 dataBytes = frameCount * as<u32>(numChannels) * 2u;
+    const u32 riffSize = 36u + dataBytes;
+    const u32 byteRate = sampleRate * as<u32>(numChannels) * 2u;
+    const u16 blockAlign = numChannels * 2u;
+
+    Array<u8> buf;
+    buf.resize(as<usize>(44u + dataBytes), 0u);
+    auto putU16 = [&](usize off, u16 v) noexcept {
+        buf[off + 0u] = as<u8>(v & 0xFFu);
+        buf[off + 1u] = as<u8>((v >> 8u) & 0xFFu);
+    };
+    auto putU32 = [&](usize off, u32 v) noexcept {
+        buf[off + 0u] = as<u8>(v & 0xFFu);
+        buf[off + 1u] = as<u8>((v >> 8u) & 0xFFu);
+        buf[off + 2u] = as<u8>((v >> 16u) & 0xFFu);
+        buf[off + 3u] = as<u8>((v >> 24u) & 0xFFu);
+    };
+    buf[0] = 'R'; buf[1] = 'I'; buf[2] = 'F'; buf[3] = 'F';
+    putU32(4u, riffSize);
+    buf[8] = 'W'; buf[9] = 'A'; buf[10] = 'V'; buf[11] = 'E';
+    buf[12] = 'f'; buf[13] = 'm'; buf[14] = 't'; buf[15] = ' ';
+    putU32(16u, 16u);
+    putU16(20u, 1u); // PCM
+    putU16(22u, numChannels);
+    putU32(24u, sampleRate);
+    putU32(28u, byteRate);
+    putU16(32u, blockAlign);
+    putU16(34u, bitsPerSample);
+    buf[36] = 'd'; buf[37] = 'a'; buf[38] = 't'; buf[39] = 'a';
+    putU32(40u, dataBytes);
+
+    constexpr keel::f64 kTwoPi = 6.28318530717958647692;
+    for (u32 i = 0u; i < frameCount; ++i) {
+        const keel::f64 t = as<keel::f64>(i) / as<keel::f64>(sampleRate);
+        const keel::f64 sL = 0.70 * keel::sin(kTwoPi * 440.0 * t);
+        const keel::f64 sR = 0.55 * keel::sin(kTwoPi * 880.0 * t);
+        const keel::i16 pcmL = as<keel::i16>(sL * 32767.0);
+        const keel::i16 pcmR = as<keel::i16>(sR * 32767.0);
+        const usize base = 44u + as<usize>(i) * 4u;
+        putU16(base + 0u, as<u16>(pcmL));
+        putU16(base + 2u, as<u16>(pcmR));
     }
     return keel::fs_write_file(path, buf.as_ref()).is_ok();
 }
@@ -214,6 +280,12 @@ public:
 
         const String sigPath = keel::path_join(d3.as_ref(), "signals.m");
         keel::discard(keel::fs_write_text(sigPath.as_ref(), kSignalsMSource));
+
+        const String audioScriptPath = keel::path_join(d3.as_ref(), "audio_devices.m");
+        keel::discard(keel::fs_write_text(audioScriptPath.as_ref(), kAudioDevicesMSource));
+
+        const String wavPath = keel::path_join(d3.as_ref(), "test_tone.wav");
+        if (!keel::fs_exists(wavPath.as_ref())) keel::discard(write_sample_wav_file(wavPath.as_ref()));
 
         const String pkgModPath = keel::path_join(d6.as_ref(), "deck_banner.m");
         keel::discard(keel::fs_write_text(pkgModPath.as_ref(),
@@ -489,6 +561,29 @@ public:
     }
 
     bool isMRuntimeAvailable() const noexcept override { return m_m != nullptr; }
+
+    bool supportsEmbeddedIde() const noexcept override {
+        return m_m ? m_m->supportsEmbeddedIde() : false;
+    }
+    u64 spawnIdeWorkerChannel(keel::ipc::IpcChannel& outClientChannel) override {
+        return m_m ? m_m->spawnIdeWorkerChannel(outClientChannel) : 0u;
+    }
+    void stopIdeWorkerChannel(u64 workerId) noexcept override {
+        if (m_m) m_m->stopIdeWorkerChannel(workerId);
+    }
+    String resolveIdeHostPath(StringRef vfsPath) const override {
+        return m_m ? m_m->resolveIdeHostPath(vfsPath) : String::from(vfsPath);
+    }
+    String toDeckVfsPath(StringRef ideOrVfsPath) const override {
+        return m_m ? m_m->toDeckVfsPath(ideOrVfsPath) : String::from(ideOrVfsPath);
+    }
+    String defaultIdeWorkingDir() const override {
+        return m_m ? m_m->defaultIdeWorkingDir() : String::from("/data/scripts");
+    }
+    void getDefaultIdeSearchPaths(Array<String>& outPaths) const override {
+        if (m_m) m_m->getDefaultIdeSearchPaths(outPaths);
+        else outPaths.clear();
+    }
 
     void listRunningUiApps(Array<DeckRunningUiAppInfo>& out) const override {
         out.clear();
@@ -830,7 +925,7 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     }
     win.SetRenderCallback([&](guikit::Context& ui) { wb.Render(ui, &win); });
 
-    // Pre-populate Terminal with two sessions, OS commands, Workspace variables, and live Figures.
+    // Pre-populate Terminal with two isolated sessions, OS commands, and Workspace variables.
     wb.RefreshAll(&win);
     keel::discard(wb.CreateTerminalSession("/boot/EFI/BOOT"));
     wb.SetActiveTerminalSession(0u);
@@ -840,8 +935,6 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     wb.SubmitTerminalLine("sig = sin(2 * pi * 3 * t) + 0.35 * cos(2 * pi * 9 * t);");
     wb.SubmitTerminalLine("gain = 42");
     wb.SubmitTerminalLine("host = uname");
-    wb.SubmitTerminalLine("figure('Harmonic Signal'); plot(t, sig, 'Composite'); hold on; plot(t, 0.6 * sin(2 * pi * 3 * t), 'Carrier 3 Hz'); xlabel('Time (s)'); ylabel('Amplitude');");
-    wb.SubmitTerminalLine("env = exp(-3.2 * t) .* cos(2 * pi * 6 * t); figure('Damped Impulse'); plot(t, env, 'Response'); xlabel('Time (s)');");
     wb.RefreshAll(&win);
 
     bool allOk = true;
@@ -865,8 +958,41 @@ i32 dump_all_screenshots(StringRef rootDir, StringRef outDir) {
     snap("02b_commander_editor.png");
     wb.CloseCommanderSubView();
 
+    if (wb.RunScriptInModal("/data/scripts/signals.m")) {
+        for (u32 spin = 0u; spin < 250u; ++spin) {
+            win.StepRenderFrameNow();
+            if (!wb.ScriptRunnerModal().IsBusy() && wb.ScriptRunnerModal().FigureCount() >= 2u) {
+                break;
+            }
+            keel::sleep_ns(8000000ULL);
+        }
+        snap("02c_script_run_console.png");
+        wb.ScriptRunnerModal().SetActiveTab(ScriptRunTab::Figures);
+        for (u32 k = 0u; k < 10u; ++k) {
+            win.StepRenderFrameNow();
+            keel::sleep_ns(5000000ULL);
+        }
+        snap("02d_script_run_figures.png");
+        wb.ScriptRunnerModal().SetActiveTab(ScriptRunTab::Workspace);
+        for (u32 k = 0u; k < 10u; ++k) {
+            win.StepRenderFrameNow();
+            keel::sleep_ns(5000000ULL);
+        }
+        snap("02e_script_run_workspace.png");
+        wb.ScriptRunnerModal().Close();
+    }
+
+    if (wb.IsIdeAvailable()) {
+        keel::discard(wb.OpenFileInIde("/data/scripts/signals.m"));
+        for (u32 k = 0u; k < 15u; ++k) {
+            win.StepRenderFrameNow();
+            keel::sleep_ns(6000000ULL);
+        }
+        snap("03a_ide.png");
+    }
+
     wb.SetSection(DeckSection::Terminal);
-    snap("03_terminal_m.png");
+    snap("03b_terminal_m.png");
 
     wb.SetSection(DeckSection::Processes);
     wb.SetProcessesTab(0);

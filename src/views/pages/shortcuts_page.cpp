@@ -96,7 +96,7 @@ void ShortcutsPage::LaunchAt(
     }
     if (s.kind == DeckShortcutKind::App &&
         cbs.onOpenInInspector &&
-        guikit::inspector::FileInspectSource::CanInspectFile(s.target.as_ref())) {
+        guikit::inspector::FileInspectSource::IsRichInspectableFile(s.target.as_ref())) {
         cbs.onOpenInInspector(s.target.as_ref());
         m_lastLaunchTitle.assign(s.title.as_ref());
         m_lastLaunchOutput = format("Inspected {}", s.target.as_ref());

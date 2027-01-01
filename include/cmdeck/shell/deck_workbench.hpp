@@ -48,7 +48,7 @@ public:
     [[nodiscard]] bool OpenCommanderViewer(keel::StringRef vfsPath);
     [[nodiscard]] bool OpenCommanderEditor(keel::StringRef vfsPath, bool allowCreateNew = false);
     void OpenCommanderInspector(keel::StringRef vfsPath);
-    void OpenFileInInspector(keel::StringRef vfsPath, bool splitCompare = false);
+    void OpenFileInInspector(keel::StringRef vfsPath);
     [[nodiscard]] InspectorPage& Inspector() noexcept { return m_inspectorPage; }
     [[nodiscard]] const InspectorPage& Inspector() const noexcept { return m_inspectorPage; }
     [[nodiscard]] bool OpenFileInIde(keel::StringRef vfsPath, keel::u32 line = 0u, keel::u32 col = 1u);

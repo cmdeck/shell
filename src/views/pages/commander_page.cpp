@@ -402,13 +402,6 @@ void CommanderPage::PopulateHooks(
         openInsp.tooltip = String::from("Open in multi-tab Inspector Workbench");
         openInsp.primary = true;
         outActions.push_back(keel::move(openInsp));
-
-        guikit::inspector::InspectHostAction cmpInsp{};
-        cmpInsp.id = String::from("compare_inspector");
-        cmpInsp.label = String::from("Split Compare");
-        cmpInsp.tooltip = String::from("Compare side-by-side in Inspector Workbench");
-        cmpInsp.primary = false;
-        outActions.push_back(keel::move(cmpInsp));
     }
     if (cbs.onOpenInIde) {
         guikit::inspector::InspectHostAction ideAct{};
@@ -424,10 +417,7 @@ void CommanderPage::PopulateHooks(
             const String vfsPath = backend.toDeckVfsPath(ctx.rootUri);
             if (ctx.actionId == "open_inspector" && cbs.onOpenInInspector) {
                 CloseSubView();
-                cbs.onOpenInInspector(vfsPath.as_ref(), false);
-            } else if (ctx.actionId == "compare_inspector" && cbs.onOpenInInspector) {
-                CloseSubView();
-                cbs.onOpenInInspector(vfsPath.as_ref(), true);
+                cbs.onOpenInInspector(vfsPath.as_ref());
             } else if (ctx.actionId == "open_ide" && cbs.onOpenInIde) {
                 CloseSubView();
                 cbs.onOpenInIde(vfsPath.as_ref(), 1u, 1u);

@@ -28,7 +28,7 @@ void InspectorPage::EnsureMountedPaths(bool dataMounted) {
     }
 }
 
-void InspectorPage::OpenFile(bool dataMounted, StringRef vfsPath, bool splitCompare) {
+void InspectorPage::OpenFile(bool dataMounted, StringRef vfsPath) {
     if (vfsPath.empty()) {
         return;
     }
@@ -36,11 +36,7 @@ void InspectorPage::OpenFile(bool dataMounted, StringRef vfsPath, bool splitComp
     const String normVfs = NormalizeVfsInput("/data", vfsPath);
     const String hostPath = m_backend.resolveIdeHostPath(normVfs.as_ref());
     const StringRef target = hostPath.empty() ? normVfs.as_ref() : hostPath.as_ref();
-    if (splitCompare) {
-        m_workbench.OpenCompareFile(target);
-    } else {
-        m_workbench.OpenFile(target);
-    }
+    m_workbench.OpenFile(target);
 }
 
 void InspectorPage::Render(guikit::Context& ui, bool dataMounted) {

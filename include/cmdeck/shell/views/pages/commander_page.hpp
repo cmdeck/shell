@@ -19,7 +19,7 @@ struct CommanderPageCallbacks {
     keel::Function<void()> onSaveUiConfig{};
     keel::Function<void(const DeckShortcut& sc)> onPinShortcut{};
     keel::Function<void(keel::StringRef scriptPath)> onRunScript{};
-    keel::Function<void(keel::StringRef filePath, bool splitCompare)> onOpenInInspector{};
+    keel::Function<void(keel::StringRef filePath)> onOpenInInspector{};
     keel::Function<void(keel::StringRef filePath, keel::usize line1, keel::usize col1)> onOpenInIde{};
     keel::Function<void(keel::StringRef title, keel::StringRef output, bool isError)> onRecordLaunch{};
     keel::Function<void()> onForceSnapshot{};

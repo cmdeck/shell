@@ -79,9 +79,9 @@ void DeckWorkbench::OpenCommanderInspector(StringRef vfsPath) {
     SetSection(DeckSection::Commander);
 }
 
-void DeckWorkbench::OpenFileInInspector(StringRef vfsPath, bool splitCompare) {
+void DeckWorkbench::OpenFileInInspector(StringRef vfsPath) {
     m_commanderPage.CloseSubView();
-    m_inspectorPage.OpenFile(m_snap.data_mounted, vfsPath, splitCompare);
+    m_inspectorPage.OpenFile(m_snap.data_mounted, vfsPath);
     SetSection(DeckSection::Inspector);
 }
 
@@ -234,7 +234,7 @@ void DeckWorkbench::LaunchShortcutAt(usize idx) {
             SetSection(DeckSection::Commander);
         },
         .onOpenInInspector = [&](StringRef filePath) {
-            OpenFileInInspector(filePath, false);
+            OpenFileInInspector(filePath);
         },
         .onRunScript = [&](StringRef scriptPath) { RunScriptAction(nullptr, scriptPath); },
         .onForceSnapshot = [&]() { m_forceSnapshot = true; },
@@ -393,8 +393,8 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
             });
         },
         .onRunScript = [&, win](StringRef scriptPath) { RunScriptAction(win, scriptPath); },
-        .onOpenInInspector = [&](StringRef vfsPath, bool splitCompare) {
-            OpenFileInInspector(vfsPath, splitCompare);
+        .onOpenInInspector = [&](StringRef vfsPath) {
+            OpenFileInInspector(vfsPath);
         },
         .onOpenInIde = showIde
             ? keel::Function<void(StringRef, usize, usize)>([&, win](StringRef vfsPath, usize line1, usize col1) {
@@ -457,7 +457,7 @@ void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
                             SetSection(DeckSection::Commander);
                         },
                         .onOpenInInspector = [&](StringRef filePath) {
-                            OpenFileInInspector(filePath, false);
+                            OpenFileInInspector(filePath);
                         },
                         .onRunScript = [&, win](StringRef scriptPath) { RunScriptAction(win, scriptPath); },
                         .onForceSnapshot = [&]() { m_forceSnapshot = true; },

@@ -326,14 +326,14 @@ keel::i32 main() {
             cwb.CloseCommanderSubView();
             check(cwb.ActiveCommanderMode() == CommanderMode::Panels, "commander.close_inspector_to_panels");
 
-            // Multi-tab `InspectorPage` (`DeckSection::Inspector`) + side-by-side Split Compare without NumKit!
+            // Multi-tab `InspectorPage` (`DeckSection::Inspector`) without NumKit!
             const keel::String csvHost2 = keel::path_join(cmdTmp.value().as_ref(), "telemetry_b.csv");
             keel::discard(keel::fs_write_text(csvHost2.as_ref(), "time_s,voltage_v\n0.0,3.35\n0.5,3.33\n"));
-            cwb.OpenFileInInspector("/data/telemetry.csv", false);
+            cwb.OpenFileInInspector("/data/telemetry.csv");
             check(cwb.Section() == DeckSection::Inspector && cwb.Inspector().TabCount() == 1u,
                   "inspector_page.open_tab_1");
-            cwb.Inspector().Workbench().OpenCompareFile(csvHost2.as_ref());
-            check(cwb.Inspector().IsSplitCompare(), "inspector_page.split_compare_active");
+            cwb.Inspector().Workbench().OpenFile(csvHost2.as_ref());
+            check(cwb.Inspector().TabCount() == 2u, "inspector_page.open_tab_2");
             for (keel::u32 f = 0u; f < 3u; ++f) {
                 ui.BeginFrame({1280.0f, 720.0f}, 1.0f);
                 cwb.Render(ui, nullptr);

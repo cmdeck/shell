@@ -21,6 +21,11 @@ DeckWorkbench::DeckWorkbench(IDeckSystemBackend& backend)
     m_terminalPage.SetSaveUiConfigHook([this]() { SaveUiConfig(); });
 }
 
+DeckWorkbench::~DeckWorkbench() {
+    m_inspectorPage.Workbench().FileSource().SetWakeCallback({});
+    m_commanderPage.Workbench().InspectSource().SetWakeCallback({});
+}
+
 void DeckWorkbench::SetSection(DeckSection sec) {
     if (sec != DeckSection::RunningApp) {
         m_lastOsSection = sec;
@@ -312,6 +317,16 @@ void DeckWorkbench::HandleGlobalShortcuts(guikit::Context& ui) {
 
 void DeckWorkbench::Render(guikit::Context& ui, guikit::MainWindow* win) {
     using namespace guikit;
+    if (win != m_boundWakeWindow) {
+        m_boundWakeWindow = win;
+        if (win != nullptr) {
+            m_inspectorPage.Workbench().FileSource().SetWakeCallback([win]() { win->WakeUp(); });
+            m_commanderPage.Workbench().InspectSource().SetWakeCallback([win]() { win->WakeUp(); });
+        } else {
+            m_inspectorPage.Workbench().FileSource().SetWakeCallback({});
+            m_commanderPage.Workbench().InspectSource().SetWakeCallback({});
+        }
+    }
     const u64 nowMs = MonotonicMsSafe();
     if (m_forceSnapshot || (nowMs - m_lastSnapshotMs) >= kSnapshotIntervalMs) {
         RefreshAll(win);

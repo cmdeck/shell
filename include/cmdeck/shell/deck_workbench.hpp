@@ -32,6 +32,7 @@ namespace cmdeck::shell {
 class DeckWorkbench {
 public:
     explicit DeckWorkbench(IDeckSystemBackend& backend);
+    ~DeckWorkbench();
 
     void Render(guikit::Context& ui, guikit::MainWindow* win);
 
@@ -117,6 +118,7 @@ private:
     HardwarePage m_hardwarePage{};
     SettingsPage m_settingsPage{};
     RunningAppPage m_runningAppPage{};
+    guikit::MainWindow* m_boundWakeWindow = nullptr;
 };
 
 } // namespace cmdeck::shell
